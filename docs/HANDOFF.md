@@ -56,3 +56,7 @@ Final feature head `362e2a7` passed [branch CI](https://github.com/chenjing2000/
 Verify final documentation-only main CI; synchronize local main and safely remove the merged local and remote feature branch after confirming tree identity. No repeat application testing is necessary for the documentation-only follow-up.
 
 For future changes, start from synchronized main, follow AGENTS.md and WindowsAppPlaybook, preserve user files, and update existing documents rather than adding redundant ones. No repeat local application run is necessary for documentation-only changes.
+
+## Comprehensive review (in progress)
+
+User authorized the comprehensive review plan on 2026-12-01: R0 baseline, R1 correctness and reliability, R2 simplification, R3 measured optimization, R4 test/engineering cleanup, R5 review and R6 acceptance. Work only on `refactor/comprehensive-review` based on `efb45a1`; no new product features, changes to persisted formats, version/tag/release, or merge without explicit authorization. R0 adds an opt-in device-independent cache/PCM benchmark; actual Windows measurements pending. First R1 scope is C01/C02/P03: distinguish source validation from cache IO failures and avoid repeated initial cache lookup while preserving notifications, cancellation and source verification. See Testing for the benchmark protocol.
