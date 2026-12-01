@@ -1856,17 +1856,32 @@ internal static class UiChecks
                                 "Removing " + (paused ? "paused" : "stopped") + " track unloads without starting the remaining track");
                         }
 
-                        // Enter on the restored focused row must still play that row.
-                        var nextTrack = (AudioTrack)list.SelectedItem;
+                        // Let WPF finish normal layout/focus restoration; never focus a row from this test.
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                         list.UpdateLayout();
-                        var nextRow = (DataGridRow)list.ItemContainerGenerator.ContainerFromItem(nextTrack);
-                        var nextCell = FindVisual<DataGridCell>(nextRow)!;
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        var nextTrack = (AudioTrack)list.SelectedItem;
+                        var nextRow = list.ItemContainerGenerator.ContainerFromItem(nextTrack) as DataGridRow;
+                        string FocusState() => $"active={window.IsActive}, listEnabled={list.IsEnabled}, listFocus={list.IsKeyboardFocusWithin}, " +
+                            $"rowFocus={nextRow?.IsKeyboardFocusWithin}, focusedElement={Keyboard.FocusedElement?.GetType().Name ?? "null"}, " +
+                            $"selectedIndex={list.SelectedIndex}, currentCellMatches={ReferenceEquals(list.CurrentCell.Item, nextTrack)}, busy={session.IsBusy}";
+                        Assert(list.SelectedItems.Count == 1 && ReferenceEquals(list.CurrentCell.Item, nextTrack),
+                            "Loaded-track removal restores selection and current cell: " + FocusState());
+                        Assert(nextRow is not null, "Remaining row is realized: " + FocusState());
+                        Assert(list.IsKeyboardFocusWithin && nextRow!.IsKeyboardFocusWithin,
+                            "Loaded-track removal restores keyboard focus to remaining row: " + FocusState());
+                        Assert(Keyboard.FocusedElement is UIElement && Keyboard.Modifiers == ModifierKeys.None && !session.IsBusy,
+                            "Restored keyboard target is ready for unmodified Enter: " + FocusState());
                         var nextEnter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Enter)
                             { RoutedEvent = Keyboard.PreviewKeyDownEvent };
-                        nextCell.RaiseEvent(nextEnter);
+                        ((UIElement)Keyboard.FocusedElement!).RaiseEvent(nextEnter);
+                        Assert(nextEnter.Handled, "Restored focused row handles Enter: " + FocusState());
                         if (session.ActiveOperation is Task enterAfterRemoval) await enterAfterRemoval;
-                        Assert(nextEnter.Handled && ReferenceEquals(session.LoadedTrack, nextTrack) && modePlayer.IsPlaying,
-                            "Enter plays the restored focused row after removal");
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(ReferenceEquals(session.LoadedTrack, nextTrack),
+                            $"Enter loads the remaining selected track: loaded={session.LoadedTrack?.FilePath ?? "null"}, expected={nextTrack.FilePath}, error={session.LastError?.Message ?? "none"}");
+                        Assert(modePlayer.IsPlaying,
+                            $"Enter starts playback of the restored focused row: state={modePlayer.PlaybackState}, position={modePlayer.GetCurrentTime()}, duration={modePlayer.GetDuration()}, error={session.LastError?.Message ?? "none"}");
                         modeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         string shortModePath = Path.Combine(modeFolder, "03.wav");
                         using (var shortWriter = new WaveFileWriter(shortModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
