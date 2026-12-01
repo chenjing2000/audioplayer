@@ -729,16 +729,18 @@ Check("Trim WAV output is separately saved, validated, and never overwritten", (
     {
         float[] input = Signal(100, 7000, 100);
         WaveFileWriter.CreateWaveFile16(source, new Samples(input, 1000, 1, int.MaxValue));
-        long originalLength = new FileInfo(source).Length;
+        byte[] original = File.ReadAllBytes(source);
         SilenceTrimResult trimmed = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(trimmed.TrimmedRangeCount == 1 && Math.Abs(trimmed.RemovedDuration.TotalSeconds - 5) < 0.01);
         Assert(trimmed.OutputPath == Path.Combine(folder, "sample.new.wav"));
-        Assert(new FileInfo(source).Length == originalLength, "Original source modified");
+        Assert(File.ReadAllBytes(source).SequenceEqual(original), "Original source modified");
         using (var output = new AudioFileReader(trimmed.OutputPath))
             Assert(Math.Abs(output.TotalTime.TotalSeconds - 2.2) < 0.02);
         Assert(trimmed.OutputSilenceSaved, "Re-encoded output must have its own silence result");
         Assert(File.Exists(SilenceResultStore.GetPath(source)), "Source has independent silent_segments.json");
         Assert(File.Exists(SilenceResultStore.GetPath(trimmed.OutputPath)), "Output has independent silent_segments.json");
+        byte[] firstOutput = File.ReadAllBytes(trimmed.OutputPath);
+        byte[] firstCache = File.ReadAllBytes(SilenceResultStore.GetPath(trimmed.OutputPath));
         var second = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         var third = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(second.OutputPath == Path.Combine(folder, "sample.new (1).wav"));
@@ -749,9 +751,80 @@ Check("Trim WAV output is separately saved, validated, and never overwritten", (
         var reusedSlot = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(reusedSlot.OutputPath == second.OutputPath && reusedSlot.OutputSilenceSaved,
             "Smallest available numbered slot is used without preserving stale coordinates");
+        Assert(File.ReadAllBytes(source).SequenceEqual(original), "Repeated trim changed original audio");
+        Assert(File.ReadAllBytes(trimmed.OutputPath).SequenceEqual(firstOutput)
+            && File.ReadAllBytes(SilenceResultStore.GetPath(trimmed.OutputPath)).SequenceEqual(firstCache),
+            "Repeated trim overwrote existing audio or its cache");
     }
     finally { Directory.Delete(folder, true); }
 });
+Check("Trim commit honors cancellation and preserves occupied names and committed files", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "trim-commit-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        string occupied = Path.Combine(folder, "lesson.new.wav");
+        string temporary = Path.Combine(folder, ".lesson.new." + Guid.NewGuid().ToString("N") + ".wav");
+        string next = Path.Combine(folder, "lesson.new (1).wav");
+        byte[] original = [1, 2, 3, 4], existing = [5, 6, 7, 8], output = [9, 10, 11, 12];
+        File.WriteAllBytes(source, original);
+        File.WriteAllBytes(occupied, existing);
+        File.WriteAllBytes(temporary, output);
+
+        using (var canceled = new CancellationTokenSource())
+        {
+            canceled.Cancel();
+            bool rejected = false;
+            try { SilenceTrimmer.CommitOutput(temporary, folder, "lesson", ".wav", canceled.Token); }
+            catch (OperationCanceledException) { rejected = true; }
+            Assert(rejected && !File.Exists(next) && File.ReadAllBytes(temporary).SequenceEqual(output),
+                "Canceled commit must not move the staged file");
+            Assert(File.ReadAllBytes(source).SequenceEqual(original) && File.ReadAllBytes(occupied).SequenceEqual(existing));
+        }
+
+        using var active = new CancellationTokenSource();
+        Assert(SilenceTrimmer.CommitOutput(temporary, folder, "lesson", ".wav", active.Token) == next);
+        active.Cancel();
+        Assert(!File.Exists(temporary) && File.ReadAllBytes(next).SequenceEqual(output)
+            && File.ReadAllBytes(source).SequenceEqual(original) && File.ReadAllBytes(occupied).SequenceEqual(existing),
+            "Successful commit must preserve the original and occupied destination");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Canceled trim leaves original audio and existing output untouched", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "trim-cancel-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        var existing = SilenceTrimmer.TrimAsync(source, options).GetAwaiter().GetResult();
+        byte[] original = File.ReadAllBytes(source);
+        byte[] output = File.ReadAllBytes(existing.OutputPath);
+        string sourceCache = SilenceResultStore.GetPath(source);
+        string outputCache = SilenceResultStore.GetPath(existing.OutputPath);
+        byte[] originalCache = File.ReadAllBytes(sourceCache), existingCache = File.ReadAllBytes(outputCache);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        bool rejected = false;
+        try { SilenceTrimmer.TrimAsync(source, options, cancellation.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { rejected = true; }
+        Assert(rejected && Directory.GetFiles(folder).Length == 2
+            && Directory.GetFiles(Path.GetDirectoryName(sourceCache)!).Length == 2);
+        Assert(File.ReadAllBytes(source).SequenceEqual(original)
+            && File.ReadAllBytes(existing.OutputPath).SequenceEqual(output)
+            && File.ReadAllBytes(sourceCache).SequenceEqual(originalCache)
+            && File.ReadAllBytes(outputCache).SequenceEqual(existingCache),
+            "Canceled trim changed previously committed files");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("FFmpeg concat list retains original time ranges and escapes apostrophes", () =>
 {
     var cuts = new List<SilenceCut>
