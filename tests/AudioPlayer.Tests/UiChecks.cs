@@ -375,6 +375,21 @@ internal static class UiChecks
                         Assert(trimButton.IsEnabled,
                             "Cached silence enables scissors even with a one-sample EOF rounding difference");
 
+                        string extraSource = Path.Combine(resultFolder, "extra.wav");
+                        File.Copy(source, extraSource);
+                        await window.Controller.LoadFolderAsync(resultFolder);
+                        var cachedTrack = list.Items.OfType<AudioTrack>().Single(t => t.FilePath == source);
+                        var extraTrack = list.Items.OfType<AudioTrack>().Single(t => t.FilePath == extraSource);
+                        list.SelectedItem = cachedTrack;
+                        if (window.Controller.Silence.SelectionTask is Task singleCheck) await singleCheck;
+                        Assert(trimButton.IsEnabled, "Single selected cached file is eligible for trim");
+                        list.SelectedItems.Add(extraTrack);
+                        Assert(!trimButton.IsEnabled, "Multiple selected tracks disable trim even with a valid cache");
+                        list.SelectedItems.Remove(extraTrack);
+                        if (window.Controller.Silence.SelectionTask is Task restoredCheck) await restoredCheck;
+                        Assert(trimButton.IsEnabled, "Returning to a single selection restores trim eligibility");
+                        File.Delete(extraSource);
+                        await window.Controller.LoadFolderAsync(resultFolder);
                         File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(5));
                         list.SelectedIndex = -1;
                         list.SelectedIndex = 0;
@@ -1746,6 +1761,31 @@ internal static class UiChecks
                             "Zero-duration automatic next file stops playback");
                         File.Delete(emptyModePath);
 
+                        using (var longWriter = new WaveFileWriter(firstModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
+                            longWriter.WriteSamples(new float[44100 * 12], 0, 44100 * 12);
+                        await window.Controller.LoadFolderAsync(modeFolder);
+                        await StartModeTrack(0);
+                        var retained = session.LoadedTrack;
+                        list.SelectedIndex = 1;
+                        await window.RemoveSelectedTracksAsync();
+                        Assert(ReferenceEquals(session.LoadedTrack, retained) && modePlayer.IsPlaying && list.Items.Count == 1 && File.Exists(secondModePath),
+                            "Removing another track preserves the loaded audio and playback");
+                        await window.RemoveSelectedTracksAsync();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(!session.IsLoaded && session.LoadedTrack is null && !modePlayer.IsPlaying && list.Items.Count == 0 &&
+                            session.NaturalCompletion is null && File.Exists(firstModePath), "Removing the playing track stops and unloads without Repeat All continuation");
+                        foreach (bool paused in new[] { true, false })
+                        {
+                            await window.Controller.LoadFolderAsync(modeFolder);
+                            await StartModeTrack(0);
+                            if (paused) await window.HandleShortcutAsync(Key.Space);
+                            else await session.StopAsync();
+                            list.SelectedIndex = 0;
+                            await window.RemoveSelectedTracksAsync();
+                            Assert(!session.IsLoaded && session.LoadedTrack is null && list.Items.Count == 1 &&
+                                ((AudioTrack)list.SelectedItem).FilePath == secondModePath && session.NaturalCompletion is null,
+                                "Removing " + (paused ? "paused" : "stopped") + " track unloads without starting the remaining track");
+                        }
                         modeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         string shortModePath = Path.Combine(modeFolder, "03.wav");
                         using (var shortWriter = new WaveFileWriter(shortModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
@@ -1999,6 +2039,23 @@ internal static class UiChecks
                     bitmap.Render(visual);
                     var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(bitmap));
                     using (var stream = File.Create(Path.Combine(folder, "window-preview.png"))) png.Save(stream);
+                    // Exercise the actual routed Delete key, not just the removal method.
+                    list.SelectedIndex = 1;
+                    playButton.Focus();
+                    var outsideDelete = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Delete)
+                        { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                    int countBeforeDelete = list.Items.Count;
+                    playButton.RaiseEvent(outsideDelete);
+                    Assert(!outsideDelete.Handled && list.Items.Count == countBeforeDelete, "Delete outside the playlist does not remove selected audio");
+                    var deleteCell = FindVisual<DataGridCell>(row1)!;
+                    deleteCell.Focus();
+                    var insideDelete = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Delete)
+                        { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                    deleteCell.RaiseEvent(insideDelete);
+                    if (window.Controller.Session.ActiveOperation is Task deleteOperation) await deleteOperation;
+                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    Assert(insideDelete.Handled && list.Items.Count == countBeforeDelete - 1 && list.IsKeyboardFocusWithin,
+                        "Delete inside the playlist removes the selection and restores list focus");
                     window.Close();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     Assert(!window.IsVisible && !player.IsLoaded, "Window closes and releases audio");

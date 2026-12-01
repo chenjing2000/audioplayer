@@ -1,10 +1,11 @@
 # AudioPlayer — development handoff
 
-**Updated:** 2026-11-26 — PR #23 merged; post-merge CI and Windows regression passed; final documentation CI and branch cleanup pending  
+**Updated:** 2026-12-01 — playlist selection and removal feature in development; CI and Windows acceptance pending  
 **Repository:** https://github.com/chenjing2000/audioplayer  
 **Local checkout:** `C:\Projects\AudioPlayer`  
 **Main application baseline:** `0a823b8` (PR #23 squash merge).  
-**Merged feature:** `feature/subtitle-punctuation` ([PR #23](https://github.com/chenjing2000/audioplayer/pull/23)); branch cleanup pending.  
+**Merged feature:** `feature/subtitle-punctuation` ([PR #23](https://github.com/chenjing2000/audioplayer/pull/23)); final documentation CI and branch cleanup confirmed complete.  
+**Current main:** `bf61aff`; **Active feature:** `feature/playlist-selection`, based on `bf61aff`.  
 **Last verified main application:** `0a823b8`; identical remote and local tree to accepted feature head `d14bdd6` (`d3edbf895f5cb2701cd5ffdbf46c58be18bd1806`).
 
 ## Current implementation
@@ -46,6 +47,6 @@ PR #23 (merged from `feature/subtitle-punctuation`, based on main `1255c82`): ex
 
 ## Next action
 
-Verify final documentation-only main CI, synchronize local main and clean up the merged local and remote `feature/subtitle-punctuation` branches. No repeat application acceptance is required for documentation-only changes with identical application/test code; long-article manual acceptance is qualitative, not a quantitative performance benchmark. No version change, release tag or assets authorized.
+Playlist selection: initial application/test revision `ff78561` enables native extended full-row selection, gold selected rows and focus-scoped Delete; removes only playlist entries, saves once, preserves root, closes a removed loaded track without natural continuation, and limits trimming to one selected item. Existing tests extend persistence, virtualized selection, trimming and playback cases. Review changes and verify final branch and PR CI, then request Windows Full / Publish / Test-PublishedApp and manual acceptance before any merge. No version change, release tag or assets authorized.
 
 For future changes, start from synchronized main, follow AGENTS.md and WindowsAppPlaybook, preserve user files, and update existing documents rather than adding redundant ones. No repeat local application run is necessary for documentation-only changes.

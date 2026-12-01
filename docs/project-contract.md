@@ -7,7 +7,7 @@
 - **工程入口**：`AudioPlayer/AudioPlayer.csproj`；测试：`tests/AudioPlayer.Tests/`；发布：`tools/Publish.ps1`，正式产物 `dist/AudioPlayer.exe`。
 - **运行时**：Windows x64，要求 .NET 10 Desktop Runtime；现有 framework-dependent single-file 形态保留；原文窗口需要本机 WebView2 Runtime，缺失不应影响音频播放。
 - **配置**：`<实际EXE名>.settings.json` 位于 EXE 同目录，作为原有应用约定保留（区别于 Playbook 的默认 `userdata` 路径）；保存失败不覆盖旧配置。
-- **播放列表**：EXE 同目录 `<实际EXE名>.playlist.json` 保存根目录和绝对音频路径；启动只恢复已保存且存在的文件，不自动播放；名称不显示扩展名，父目录见可换行圆角行提示，中文路径以可读 UTF-8 保存；播放列表是可重建索引，不需要自动备份。启动时确认缺失的路径才移除，访问错误保留旧 JSON 并提示；手动扫描失败保存空状态，保存失败提示且不清除内存列表。
+- **播放列表**：EXE 同目录 `<实际EXE名>.playlist.json` 保存根目录和绝对音频路径；启动只恢复已保存且存在的文件，不自动播放；名称不显示扩展名，父目录见可换行圆角行提示，中文路径以可读 UTF-8 保存；播放列表是可重建索引，不需要自动备份。原生整行扩展选择支持 Ctrl/Shift 和 Ctrl+A；列表焦点内 Delete 只移除选中项，批量原子保存一次，原文件及关联文件不变，重启保留结果、刷新恢复，删除全部仍保留根路径。删除当前加载项时停止并卸载、不自动续播；其他删除不影响当前播放。仅单选允许静音裁剪。启动时确认缺失的路径才移除，访问错误保留旧 JSON 并提示；手动扫描失败保存空状态，保存失败提示且不清除内存列表。
 - **音频素材**：由用户选择的外部文件夹拥有，源音频只读；长静音处理的新文件放在源文件同目录 `<stem>.new.<ext>`，如果目标文件已存在则自动避让；按 ` (1)`、` (2)` 等递增命名并始终禁止覆盖。
 - **产品规则**：当前功能和输出路径以 [程序说明](program-overview.md) 为准。旧 [长静音规格](specs/Long-Silence-Trimming.md)、[结果/Toast 规格](specs/Results-Cache-Toast-Refactor.md) 与 [FFmpeg 规格](specs/FFmpeg-M4A-Stream-Copy.md) 保留设计历史，不覆盖后续已合并变更。
 - **行为保护**：音频播放、暂停、停止、Seek、左右方向键内存停顿导航、递归目录扫描、设置保存与 WPF Toast 错误提示保留；每个音频只持久化一份 `results/<完整音频文件名>.silent_segments.json`，不使用 SHA 或旧缓存兼容。
