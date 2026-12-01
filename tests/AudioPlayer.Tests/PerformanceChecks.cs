@@ -113,6 +113,44 @@ internal static class PerformanceChecks
         finally { Directory.Delete(folder, true); }
     }
 
+    internal static async Task RunCutEligibilityAsync()
+    {
+        Console.WriteLine($"BENCHMARK | {Environment.OSVersion} | .NET {Environment.Version} | logical CPU {Environment.ProcessorCount}");
+        Console.WriteLine("Release; 200 evaluations per sample; 1 warm-up, 5 measured runs; elapsed milliseconds; no file IO");
+        foreach (int count in new[] { 100, 1000, 10000 })
+        {
+            foreach (bool eligible in new[] { true, false })
+            {
+                var ranges = Enumerable.Range(0, count).Select(i => new SilenceRange
+                {
+                    Start = TimeSpan.FromSeconds(i * 4),
+                    End = TimeSpan.FromSeconds(i * 4 + (eligible ? 3 : 1))
+                }).ToArray();
+                const int repetitions = 200;
+                foreach (bool plan in new[] { true, false, false, true })
+                {
+                    Func<bool> evaluate = plan
+                        ? () => SilenceTrimmer.PlanCuts(ranges, 48000, 2m).Count > 0
+                        : () => SilenceTrimmer.HasCuts(ranges, 48000, 2m);
+                    string name = $"P04-{(plan ? "plan" : "eligibility")}-{(eligible ? "cuts" : "no-cuts")}-{count}";
+                    await MeasureAsync(name, () => { }, () =>
+                    {
+                        for (int i = 0; i < repetitions; i++)
+                            if (evaluate() != eligible)
+                                throw new InvalidOperationException("Unexpected eligibility.");
+                        return Task.CompletedTask;
+                    });
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    for (int i = 0; i < repetitions; i++)
+                        if (evaluate() != eligible)
+                            throw new InvalidOperationException("Unexpected eligibility.");
+                    long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+                    Console.WriteLine($"ALLOCATION | {name} | bytes-per-evaluation={bytes / (double)repetitions:F2}");
+                }
+            }
+        }
+    }
+
     private static void CreateWave(string path, int seconds)
     {
         const int rate = 48000;

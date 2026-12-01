@@ -10,6 +10,12 @@ using PlayerEngine = global::AudioPlayer.Playback.PlaybackEngine;
 using NAudio.Wave;
 using System.IO;
 
+if (args.Contains("--benchmark-cuts"))
+{
+    await PerformanceChecks.RunCutEligibilityAsync();
+    return 0;
+}
+
 if (args.Contains("--benchmark-library"))
 {
     await PerformanceChecks.RunLibraryAsync();
@@ -917,6 +923,52 @@ Check("Trim plan keeps equal sides and drops only middle", () =>
     Assert(SilenceTrimmer.PlanCuts(silence, 1000, 7.000m).Count == 0);
     Assert(SilenceTrimmer.PlanCuts(silence, 1000, 8.000m).Count == 0);
 });
+Check("Trim eligibility shares exact frame rounding and full range validation", () =>
+{
+    SilenceRange Range(long start, long end) => new()
+    {
+        Start = TimeSpan.FromTicks(start), End = TimeSpan.FromTicks(end)
+    };
+    // For 1000 Hz, one sample is 10000 ticks. Away-from-zero rounding
+    // at each endpoint determines whether a cut is strictly longer.
+    var cases = new[]
+    {
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20000000) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20004999) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20005000) }, Rate: 1000, Allowed: 2m, Expected: true),
+        (Ranges: new[] { Range(5000, 20005000) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20005000) }, Rate: 1000, Allowed: 2.0005m, Expected: false),
+        (Ranges: new[] { Range(0, 20015000) }, Rate: 1000, Allowed: 2.0005m, Expected: true),
+        (Ranges: new[] { Range(0, 30000000), Range(30000000, 31000000) }, Rate: 44100, Allowed: 2m, Expected: true),
+        (Ranges: new[] { Range(0, 30000000) }, Rate: 48000, Allowed: decimal.MaxValue, Expected: false),
+    };
+    foreach (var item in cases)
+    {
+        bool eligible = SilenceTrimmer.HasCuts(item.Ranges, item.Rate, item.Allowed);
+        Assert(eligible == item.Expected
+            && eligible == (SilenceTrimmer.PlanCuts(item.Ranges, item.Rate, item.Allowed).Count > 0));
+    }
+
+    Type? Failure(Action action)
+    {
+        try { action(); return null; }
+        catch (Exception ex) { return ex.GetType(); }
+    }
+    var invalid = new[]
+    {
+        (Ranges: new[] { Range(0, 30000000), Range(29000000, 40000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: new[] { Range(0, 30000000), Range(40000000, 35000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: new[] { Range(-10000, 30000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 0, Allowed: 2m, Error: typeof(ArgumentOutOfRangeException)),
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 1000, Allowed: 0m, Error: typeof(ArgumentOutOfRangeException)),
+        (Ranges: new[] { Range(0, TimeSpan.MaxValue.Ticks) }, Rate: int.MaxValue, Allowed: 2m, Error: typeof(OverflowException)),
+    };
+    foreach (var item in invalid)
+        Assert(Failure(() => SilenceTrimmer.HasCuts(item.Ranges, item.Rate, item.Allowed)) == item.Error
+            && Failure(() => SilenceTrimmer.PlanCuts(item.Ranges, item.Rate, item.Allowed)) == item.Error);
+});
+
 Check("Trim output keeps all speech and frame count", () =>
 {
     const int rate = 1000;

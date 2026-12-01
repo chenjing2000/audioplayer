@@ -130,8 +130,8 @@ internal sealed class SilenceTasks
             bool available = await Task.Run(() =>
             {
                 SilenceAnalysis? cached = SilenceResultStore.TryLoadVerified(path, settings, cancellation.Token);
-                return cached is not null && SilenceTrimmer.PlanCuts(
-                    cached.Ranges, cached.Fingerprint.SampleRate, settings.AllowedSilenceSeconds).Count > 0;
+                return cached is not null && SilenceTrimmer.HasCuts(
+                    cached.Ranges, cached.Fingerprint.SampleRate, settings.AllowedSilenceSeconds);
             }, cancellation.Token);
             if (!closing && !cancellation.IsCancellationRequested && ReferenceEquals(selectionCancellation, cancellation))
             {

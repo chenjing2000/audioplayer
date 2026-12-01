@@ -134,12 +134,24 @@ public static class SilenceTrimmer
     // Accessible to tests: convert input silence ranges into deletions in integer PCM frame units.
     internal static List<SilenceCut> PlanCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds)
     {
+        var cuts = new List<SilenceCut>();
+        ScanCuts(ranges, sampleRate, allowedSeconds, cuts);
+        return cuts;
+    }
+
+    internal static bool HasCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds)
+        => ScanCuts(ranges, sampleRate, allowedSeconds, null);
+
+    // Use the same frame rounding and validate every range in either mode.
+    private static bool ScanCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds,
+        List<SilenceCut>? cuts)
+    {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (allowedSeconds <= 0) throw new ArgumentOutOfRangeException(nameof(allowedSeconds));
-        if (allowedSeconds >= (decimal)long.MaxValue / sampleRate) return new List<SilenceCut>();
+        if (allowedSeconds >= (decimal)long.MaxValue / sampleRate) return false;
         long allowedFrames = decimal.ToInt64(decimal.Round(allowedSeconds * sampleRate, 0,
             MidpointRounding.AwayFromZero));
-        var cuts = new List<SilenceCut>();
+        bool hasCuts = false;
         long previousEnd = 0;
         foreach (var range in ranges)
         {
@@ -151,11 +163,15 @@ public static class SilenceTrimmer
                 throw new InvalidDataException("静音区间顺序或边界无效。");
             previousEnd = end;
             if (end - start <= allowedFrames) continue;
-            long left = allowedFrames / 2;
-            long right = allowedFrames - left;
-            cuts.Add(new SilenceCut(start, start + left, end - right, end));
+            hasCuts = true;
+            if (cuts is not null)
+            {
+                long left = allowedFrames / 2;
+                long right = allowedFrames - left;
+                cuts.Add(new SilenceCut(start, start + left, end - right, end));
+            }
         }
-        return cuts;
+        return hasCuts;
     }
 }
 
