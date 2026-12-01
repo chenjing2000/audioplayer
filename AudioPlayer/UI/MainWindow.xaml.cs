@@ -72,7 +72,6 @@ public partial class MainWindow : Window
         Session.Reconcile += target => SynchronizeScript(reconcile: true, committedTarget: target);
         Session.PreviewChanged += target => ProgressSlider.Value = target;
         timer.Tick += (_, _) => RefreshProgress();
-        timer.Start();
         Controller.InitializeSettings();
         UpdatePlaybackModeButton();
         PlaybackModeButton.IsEnabled = Controller.SettingsFileReady;
@@ -328,6 +327,7 @@ public partial class MainWindow : Window
     private void RefreshUi()
     {
         UpdateControls();
+        UpdateProgressTimer();
         RefreshProgress();
     }
 
@@ -364,12 +364,20 @@ public partial class MainWindow : Window
         }
     }
 
+    private void UpdateProgressTimer()
+    {
+        bool playing = !Session.IsClosing && Session.IsPlaying && Session.PreviewPosition is null;
+        bool scriptVisible = ScriptHost.IsVisible && WindowState != WindowState.Minimized;
+        var interval = TimeSpan.FromMilliseconds(scriptVisible && playing ? ReaderPlaybackUpdateMs : NormalProgressUpdateMs);
+        if (timer.Interval != interval) timer.Interval = interval;
+        if (playing) timer.Start();
+        else timer.Stop();
+    }
+
     private void RefreshProgress()
     {
         if (Session.IsClosing || Session.PreviewPosition is not null) return;
         bool scriptVisible = ScriptHost.IsVisible && WindowState != WindowState.Minimized;
-        var interval = TimeSpan.FromMilliseconds(scriptVisible && Session.IsPlaying ? ReaderPlaybackUpdateMs : NormalProgressUpdateMs);
-        if (timer.Interval != interval) timer.Interval = interval;
         if (!Session.IsLoaded || Session.LoadedTrack is null) ScriptHost.SetAudio(null);
         // The reader receives no intermediate engine states during an async
         // command or main-slider gesture. Reconcile once the command finishes.
@@ -445,6 +453,7 @@ public partial class MainWindow : Window
         string label = ScriptHost.IsVisible ? "隐藏原文" : "显示原文";
         ScriptButton.ToolTip = label;
         AutomationProperties.SetName(ScriptButton, label);
+        UpdateProgressTimer();
     }
 
     private void PreviewScriptSeek(double seconds)

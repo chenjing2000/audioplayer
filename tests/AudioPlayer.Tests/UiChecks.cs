@@ -72,6 +72,17 @@ internal static class UiChecks
                         await benchmarkClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
                         return;
                     }
+                    var progressTimer = Field<DispatcherTimer>(window, "timer")!;
+                    int idleTicks = 0;
+                    EventHandler countIdleTick = (_, _) => idleTicks++;
+                    progressTimer.Tick += countIdleTick;
+                    try
+                    {
+                        await Task.Delay(350);
+                        Assert(!progressTimer.IsEnabled && idleTicks == 0,
+                            "Idle window does not schedule periodic progress refresh");
+                    }
+                    finally { progressTimer.Tick -= countIdleTick; }
                     // Exercise the same production gate independently of the window's
                     // asynchronous startup restoration. Verify the held command itself
                     // entered the gate, rather than observing an unrelated busy command.
@@ -1744,6 +1755,38 @@ internal static class UiChecks
                             readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                             Assert(window.ScriptHost.IsVisible && readerWindow.IsVisible,
                                 "Script host reuses the existing reader when shown again");
+                            Assert(!progressTimer.IsEnabled,
+                                "Opening and hiding the reader while idle does not start progress refresh");
+                            if (WaveOut.DeviceCount > 0)
+                            {
+                                string timerAudio = Path.Combine(readerFolder, "sample.wav");
+                                using (var writer = new WaveFileWriter(timerAudio, new WaveFormat(44100, 16, 1)))
+                                {
+                                    byte[] silence = new byte[44100 * 2];
+                                    for (int i = 0; i < 10; i++) writer.Write(silence, 0, silence.Length);
+                                }
+                                try
+                                {
+                                    await window.Controller.Session.RunActionAsync(() =>
+                                        window.Controller.Session.LoadTrackAsync(new AudioTrack { FilePath = timerAudio }));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
+                                        "Playing with the visible reader uses 25 ms progress refresh");
+                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(100),
+                                        "Hiding the reader during playback immediately restores 100 ms refresh");
+                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
+                                        "Showing the reader during playback immediately restores 25 ms refresh");
+                                    await window.Controller.Session.StopAsync();
+                                    Assert(!progressTimer.IsEnabled,
+                                        "Stopping playback with a visible reader stops progress refresh");
+                                }
+                                finally
+                                {
+                                    await window.Controller.Session.RunActionAsync(window.Controller.Session.CloseTrackAsync);
+                                }
+                            }
+                            else Console.WriteLine("SKIP progress interval transitions: no waveOut device available.");
                             // Closing the companion itself also hides it and preserves the instance.
                             readerWindow.Close();
                             Assert(window.ScriptHost.HasWindow && !window.ScriptHost.IsVisible &&
@@ -1840,8 +1883,13 @@ internal static class UiChecks
                         }
                         bool LoadedModeTrack(int index) => ReferenceEquals(window.Controller.Session.LoadedTrack, list.Items[index]);
                         await StartModeTrack(0);
+                        Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(100),
+                            "Ordinary playback starts 100 ms progress refresh");
                         await WaitModeAsync(() => !modePlayer.IsPlaying && modePlayer.GetCurrentTime() == modePlayer.GetDuration());
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                         Assert(LoadedModeTrack(0), "Play One stops on current file");
+                        Assert(!progressTimer.IsEnabled && Math.Abs(slider.Value - modePlayer.GetDuration().TotalSeconds) < 0.001,
+                            "Natural completion stops refresh and publishes the final position");
                         modeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         int completions = 0;
                         EventHandler countCompletion = (_, _) => Interlocked.Increment(ref completions);
@@ -1996,11 +2044,11 @@ internal static class UiChecks
                         var secondDurationTrack = (AudioTrack)list.Items[1];
                         await session.LoadTrackAsync(firstDurationTrack);
                         await session.StopAsync();
-                        Assert(slider.Value == 0 && timeText.Text == "00:00 / 00:12",
+                        Assert(!progressTimer.IsEnabled && slider.Value == 0 && timeText.Text == "00:00 / 00:12",
                             "Stopped playback refreshes the first duration at zero position");
                         await session.LoadTrackAsync(secondDurationTrack);
                         await session.StopAsync();
-                        Assert(slider.Value == 0 && timeText.Text == "00:00 / 00:01",
+                        Assert(!progressTimer.IsEnabled && slider.Value == 0 && timeText.Text == "00:00 / 00:01",
                             "Changed duration refreshes the time label at the same slider value");
                         await window.Controller.LoadFolderAsync(modeFolder);
                         for (int attempt = 0; attempt < 4; attempt++)
@@ -2039,21 +2087,22 @@ internal static class UiChecks
                     await window.Controller.PlayTrackAsync(new AudioTrack { FilePath = seekPath });
                     window.Controller.Session.BeginPreview(2);
                     window.Controller.Session.BeginPreview(4);
-                    Assert(scriptPlayer.IsPaused && slider.Value == 4 &&
+                    Assert(scriptPlayer.IsPaused && !progressTimer.IsEnabled && slider.Value == 4 &&
                         window.Controller.Session.PreviewDebounce == TimeSpan.FromMilliseconds(150),
                         "Scroll preview pauses audio, updates slider and retains latest target");
                     await window.Controller.Session.CommitPreviewAsync();
-                    Assert(scriptPlayer.IsPlaying && scriptPlayer.GetCurrentTime().TotalSeconds >= 3.9,
+                    Assert(scriptPlayer.IsPlaying && progressTimer.IsEnabled && scriptPlayer.GetCurrentTime().TotalSeconds >= 3.9,
                         "Committed scroll seek resumes playing audio at latest target");
                     scriptPlayer.Pause();
                     window.Controller.Session.BeginPreview(2);
                     await window.Controller.Session.CommitPreviewAsync();
-                    Assert(scriptPlayer.IsPaused && Math.Abs(scriptPlayer.GetCurrentTime().TotalSeconds - 2) < 0.1,
+                    Assert(scriptPlayer.IsPaused && !progressTimer.IsEnabled && Math.Abs(slider.Value - 2) < 0.1
+                        && Math.Abs(scriptPlayer.GetCurrentTime().TotalSeconds - 2) < 0.1,
                         "Committed scroll seek preserves explicit pause");
                     await scriptPlayer.PlayAsync();
                     window.Controller.Session.BeginPreview(6);
                     await window.Controller.Session.CancelPreviewAsync();
-                    Assert(scriptPlayer.IsPlaying && scriptPlayer.GetCurrentTime().TotalSeconds < 5,
+                    Assert(scriptPlayer.IsPlaying && progressTimer.IsEnabled && scriptPlayer.GetCurrentTime().TotalSeconds < 5,
                         "Cancel pending scroll navigation restores playback without seeking");
                     window.Controller.Session.BeginPreview(6);
                     var settingsClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2094,8 +2143,8 @@ internal static class UiChecks
                     window.Controller.Session.BeginPreview(6);
                     stopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     if (window.Controller.Session.ActiveOperation is Task stoppingScript) await stoppingScript;
-                    Assert(!scriptPlayer.IsPlaying && scriptPlayer.GetCurrentTime() == TimeSpan.Zero &&
-                        !window.Controller.Session.PreviewTimerEnabled,
+                    Assert(!scriptPlayer.IsPlaying && !progressTimer.IsEnabled && slider.Value == 0 &&
+                        scriptPlayer.GetCurrentTime() == TimeSpan.Zero && !window.Controller.Session.PreviewTimerEnabled,
                         "Stop cancels pending scroll seek without restarting");
                     if (window.Controller.Silence.AnalysisTask is Task seekAnalysis) await seekAnalysis;
                     await scriptPlayer.CloseAsync();
@@ -2228,7 +2277,8 @@ internal static class UiChecks
                     window.RaiseEvent(release);
                     Task? seek = window.Controller.Session.ActiveOperation;
                     if (seek is not null) await seek;
-                    Assert(Math.Abs(player.GetCurrentTime().TotalSeconds - 5) < 0.15 && !window.Controller.Session.IsDragging, "Track click released outside slider commits seek");
+                    Assert(Math.Abs(player.GetCurrentTime().TotalSeconds - 5) < 0.15 && !window.Controller.Session.IsDragging
+                        && !progressTimer.IsEnabled && Math.Abs(slider.Value - 5) < 0.15, "Track click released outside slider commits seek");
                     await player.StopAsync();
                     Assert(player.GetCurrentTime() == TimeSpan.Zero, "Stop resets position");
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
@@ -2289,29 +2339,25 @@ internal static class UiChecks
         return done.Task;
     }
 
-    // Opt-in only. Toggle the existing timer on the owning dispatcher while
-    // the production window is stationary; no production policy is changed.
+    // Opt-in only. Observe the production timer policy without overriding it.
+    // The manual ON/OFF baseline remains available at 60293b7.
     private static async Task MeasureProgressTimerAsync(MainWindow window, string audioFolder)
     {
         var session = window.Controller.Session;
         var timer = Field<DispatcherTimer>(window, "timer")!;
         using var process = System.Diagnostics.Process.GetCurrentProcess();
-        bool originalEnabled = timer.IsEnabled;
         int ticks = 0;
         EventHandler countTick = (_, _) => ticks++;
         timer.Tick += countTick;
         Console.WriteLine($"BENCHMARK | {Environment.OSVersion} | .NET {Environment.Version} | logical CPU {Environment.ProcessorCount}");
-        Console.WriteLine("P06 | visible stationary WPF window, reader closed, 20 s per round, ON/OFF/OFF/ON; process CPU includes all threads");
+        Console.WriteLine("P06 | visible stationary WPF window, reader closed, 20 s per round, automatic timer policy; process CPU includes all threads");
 
         async Task MeasureStateAsync(string state, Func<bool> valid)
         {
-            int round = 0;
-            foreach (bool enabled in new[] { true, false, false, true })
+            for (int round = 1; round <= 2; round++)
             {
-                if (enabled) timer.Start();
-                else timer.Stop();
                 await Task.Delay(TimeSpan.FromSeconds(3));
-                if (!valid() || timer.IsEnabled != enabled)
+                if (!valid() || timer.IsEnabled)
                     throw new InvalidOperationException("Progress benchmark state changed before measurement.");
                 int beforeTicks = ticks;
                 process.Refresh();
@@ -2321,13 +2367,13 @@ internal static class UiChecks
                 watch.Stop();
                 process.Refresh();
                 double cpuMs = (process.TotalProcessorTime - beforeCpu).TotalMilliseconds;
-                if (!valid() || timer.IsEnabled != enabled)
+                if (!valid() || timer.IsEnabled)
                     throw new InvalidOperationException("Progress benchmark state changed during measurement.");
                 int delta = ticks - beforeTicks;
-                if (!enabled && delta != 0)
+                if (delta != 0)
                     throw new InvalidOperationException("Disabled progress timer still ticked.");
                 Console.WriteLine(FormattableString.Invariant(
-                    $"BENCHMARK | P06-{state} | round={++round} | timer={(enabled ? "on" : "off")} | elapsed-ms={watch.Elapsed.TotalMilliseconds:F3} | cpu-ms={cpuMs:F3} | ticks={delta} | ticks-per-second={delta / watch.Elapsed.TotalSeconds:F3} | one-core-percent={100 * cpuMs / watch.Elapsed.TotalMilliseconds:F4}"));
+                    $"BENCHMARK | P06-{state} | round={round} | timer=auto-off | elapsed-ms={watch.Elapsed.TotalMilliseconds:F3} | cpu-ms={cpuMs:F3} | ticks={delta} | ticks-per-second={delta / watch.Elapsed.TotalSeconds:F3} | one-core-percent={100 * cpuMs / watch.Elapsed.TotalMilliseconds:F4}"));
             }
         }
 
@@ -2363,8 +2409,6 @@ internal static class UiChecks
         finally
         {
             timer.Tick -= countTick;
-            if (originalEnabled) timer.Start();
-            else timer.Stop();
         }
     }
 
