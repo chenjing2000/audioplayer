@@ -32,10 +32,10 @@ internal sealed class SilenceTasks
     public void CancelAnalysis()
     {
         analysisCancellation?.Cancel();
-        AnalysisCanceled?.Invoke();
         IsAnalyzing = false;
         AnalysisReady = false;
         ranges.Clear();
+        AnalysisCanceled?.Invoke();
     }
 
     public void StartAnalysis(string path, SilenceOptions settings)
@@ -187,20 +187,25 @@ internal sealed class SilenceTasks
     public void CancelPending()
     {
         closing = true;
-        CancelAnalysis();
-        CancelSelectionCheck();
-        trimCancellation?.Cancel();
+        try { CancelAnalysis(); }
+        finally
+        {
+            try { CancelSelectionCheck(); }
+            finally { trimCancellation?.Cancel(); }
+        }
     }
 
     public async Task WaitForPendingAsync()
     {
-        await Task.WhenAll(runningAnalyses);
-        await Task.WhenAll(runningSelectionChecks);
-        if (trimTask is not null)
+        try { await Task.WhenAll(runningAnalyses.Concat(runningSelectionChecks)); }
+        finally
         {
-            try { await trimTask; }
-            catch (OperationCanceledException) { }
-            catch (Exception) { /* The initiating caller handles trim errors. */ }
+            if (trimTask is not null)
+            {
+                try { await trimTask; }
+                catch (OperationCanceledException) { }
+                catch (Exception) { /* The initiating caller handles trim errors. */ }
+            }
         }
     }
 }

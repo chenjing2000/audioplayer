@@ -448,13 +448,31 @@ public partial class MainWindow : Window
         e.Cancel = true;
         if (Session.IsClosing) return;
         Session.BeginClosing();
-        ScriptHost.Dispose();
         timer.Stop();
-        ToastMessages.Clear();
-        UpdateControls();
+        try
+        {
+            try { ScriptHost.Dispose(); }
+            finally
+            {
+                ToastMessages.Clear();
+                UpdateControls();
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("Reader/UI shutdown failed: {0}", ex);
+        }
+
         try { await Controller.ShutdownAsync(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("Application shutdown failed: {0}", ex);
+        }
         finally
         {
+            // Even a synchronous failure must leave the original Closing event
+            // before WPF permits another Close call.
+            await Dispatcher.Yield(DispatcherPriority.Background);
             allowClose = true;
             Close();
         }

@@ -1006,6 +1006,60 @@ internal static class UiChecks
                     Assert(!closingWindow.IsVisible,
                         "Closing completes after all selection checks finish");
 
+                    // A fault in one shutdown path must not bypass waiting for other
+                    // work or disposing independent resources. No audio device required.
+                    var faultClosingWindow = new MainWindow(
+                        new SettingsStore(Path.Combine(audioFolder, "UiFaultClosing.settings.json")))
+                    { ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = -20000 };
+                    faultClosingWindow.Show();
+                    if (faultClosingWindow.Controller.Session.ActiveOperation is Task faultStartup) await faultStartup;
+                    var faultSilence = faultClosingWindow.Controller.Silence;
+                    var heldSelection = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var heldTrim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var faultClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var shutdownFailure = new InvalidOperationException("Injected shutdown failure");
+                    Field<List<Task>>(faultSilence, "runningAnalyses")!.Add(Task.FromException(shutdownFailure));
+                    Field<List<Task>>(faultSilence, "runningSelectionChecks")!.Add(heldSelection.Task);
+                    typeof(SilenceTasks).GetField("trimTask", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(faultSilence, heldTrim.Task);
+                    // Both callbacks execute on the owner dispatcher. Neither failure
+                    // may prevent cancellation, waiting and final independent cleanup.
+                    faultClosingWindow.ScriptHost.VisibilityChanged += () => throw shutdownFailure;
+                    faultSilence.AnalysisCanceled += () => throw shutdownFailure;
+                    faultClosingWindow.Closed += (_, _) => faultClosed.TrySetResult();
+                    try
+                    {
+                        faultClosingWindow.Close();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(faultClosingWindow.Controller.Session.IsClosing
+                            && !Field<DispatcherTimer>(faultClosingWindow, "timer")!.IsEnabled
+                            && !faultClosed.Task.IsCompleted,
+                            "Shutdown faults still stop the timer and wait for pending selection work");
+                        heldSelection.TrySetResult();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(!faultClosed.Task.IsCompleted,
+                            "Shutdown faults still wait for pending trim work");
+                        heldTrim.TrySetResult();
+                        await faultClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert(!faultClosingWindow.IsVisible && !faultClosingWindow.ScriptHost.HasWindow,
+                            "Shutdown completes despite reader and analysis faults");
+                        var faultPlayer = Field<PlayerEngine>(faultClosingWindow.Controller.Session, "player")!;
+                        bool playerDisposed = false, playlistDisposed = false;
+                        try { await faultPlayer.StopAsync(); }
+                        catch (ObjectDisposedException) { playerDisposed = true; }
+                        try { _ = Field<CancellationTokenSource>(faultClosingWindow.Controller.Playlist, "cancellation")!.Token; }
+                        catch (ObjectDisposedException) { playlistDisposed = true; }
+                        Assert(playerDisposed && playlistDisposed,
+                            "Shutdown faults still dispose the playback engine and playlist");
+                    }
+                    finally
+                    {
+                        heldSelection.TrySetResult();
+                        heldTrim.TrySetResult();
+                        if (faultClosingWindow.IsVisible)
+                            await faultClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+
                     Assert(Math.Abs(window.FontSize - 12) < 0.01 && Math.Abs(timeText.FontSize - 12) < 0.01 && Math.Abs(list.FontSize - 12) < 0.01, "UI font size is 12");
                     Assert(Grid.GetColumn(slider) == 1 && Grid.GetColumn(timeText) == 2 && Grid.GetColumn(playButton) == 3, "Time display sits between progress slider and play button");
                     foreach (Button button in new[] { openButton, playButton, stopButton, trimButton, modeButton })

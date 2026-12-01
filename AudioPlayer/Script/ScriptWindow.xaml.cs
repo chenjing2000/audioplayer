@@ -257,10 +257,16 @@ public partial class ScriptWindow : Window
     {
         if (ownerClosing) return;
         ownerClosing = true;
-        scriptLoadCancellation?.Cancel();
-        scriptLoadCancellation = null;
-        if (IsVisible) Hide();
-        try { Reader.Dispose(); }
-        finally { Close(); }
+        try
+        {
+            scriptLoadCancellation?.Cancel();
+            if (IsVisible) Hide();
+        }
+        finally
+        {
+            scriptLoadCancellation = null;
+            try { Reader.Dispose(); }
+            finally { Close(); }
+        }
     }
 }
