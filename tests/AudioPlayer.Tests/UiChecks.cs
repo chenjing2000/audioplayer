@@ -320,6 +320,30 @@ internal static class UiChecks
                                         $"Realized adjacent rows {index} and {neighbor} alternate");
                             }
                         }
+                        Assert(list.SelectionMode == DataGridSelectionMode.Extended && list.SelectionUnit == DataGridSelectionUnit.FullRow,
+                            "Playlist uses native extended full-row selection");
+                        ApplicationCommands.SelectAll.Execute(null, list);
+                        Assert(list.SelectedItems.Count == 120 && !trimButton.IsEnabled, "Native SelectAll includes virtualized tracks and disables trim");
+                        list.UnselectAll();
+                        var keep = (AudioTrack)list.Items[1];
+                        var firstRemoved = (AudioTrack)list.Items[0];
+                        var secondRemoved = (AudioTrack)list.Items[2];
+                        list.SelectedItems.Add(firstRemoved);
+                        list.SelectedItems.Add(secondRemoved);
+                        list.UpdateLayout();
+                        Assert(((DataGridRow)list.ItemContainerGenerator.ContainerFromItem(firstRemoved)).IsSelected &&
+                            ColorOf(((DataGridRow)list.ItemContainerGenerator.ContainerFromItem(firstRemoved)).Background) == "#FFF2C867",
+                            "Selected rows use the existing gold background");
+                        await window.RemoveSelectedTracksAsync();
+                        Assert(list.Items.Count == 118 && ReferenceEquals(list.SelectedItem, keep) && list.SelectedItems.Count == 1,
+                            "Removing nonadjacent rows selects nearest remaining row");
+                        Assert(File.Exists(firstRemoved.FilePath) && File.Exists(secondRemoved.FilePath), "Removed source audio remains on disk");
+                        ApplicationCommands.SelectAll.Execute(null, list);
+                        await window.RemoveSelectedTracksAsync();
+                        Assert(list.Items.Count == 0 && list.SelectedItems.Count == 0 && refreshButton.IsEnabled && !playButton.IsEnabled,
+                            "Removing all rows retains root and refresh but disables play");
+                        await window.Controller.OpenFolderAsync(scrollFolder);
+                        Assert(list.Items.Count == 120, "Refresh restores removed audio");
                         await window.Controller.LoadFolderAsync(audioFolder);
                     }
                     finally { Directory.Delete(scrollFolder, true); }
@@ -1845,19 +1869,20 @@ internal static class UiChecks
                     Assert(player.PlaybackState == PlaybackState.Playing, "Space opens selected track and plays");
                     playButton.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(ColorOf(row0.Background) == "#FFE0DFC6", "Playing row retains active color outside row focus");
+                    Assert(ColorOf(row0.Background) == "#FFF2C867", "Selected playing row retains gold outside row focus");
                     var markerCell = FindVisual<DataGridCell>(row0)!;
                     var playingMark = FindVisual<System.Windows.Shapes.Path>(markerCell)!;
                     Point markerPosition = playingMark.TransformToAncestor(markerCell).Transform(new Point(0, 0));
                     Assert(playingMark.Visibility == Visibility.Visible && Math.Abs(markerPosition.X - (markerCell.ActualWidth - playingMark.ActualWidth) / 2) < 1, "Playing triangle is horizontally centered");
                     await window.HandleShortcutAsync(Key.Space);
                     Assert(player.PlaybackState == PlaybackState.Paused, "Space pauses");
-                    Assert(((AudioTrack)row0.Item).IsPaused && ColorOf(row0.Background) == "#FFE0DFC6", "Paused row retains bars and active color");
+                    Assert(((AudioTrack)row0.Item).IsPaused && ColorOf(row0.Background) == "#FFF2C867", "Selected paused row retains bars and gold color");
                     Assert(playingMark.Visibility == Visibility.Collapsed && FindVisual<StackPanel>(markerCell)!.Visibility == Visibility.Visible, "Pause replaces triangle with two bars");
+                    list.SelectedIndex = 1;
                     var focusCell = FindVisual<DataGridCell>(row1)!;
                     focusCell.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(row1.IsKeyboardFocusWithin && ColorOf(row1.Background) == "#FFF2C867", "Focused row uses gold background");
+                    Assert(row1.IsKeyboardFocusWithin && ColorOf(row1.Background) == "#FFF2C867", "Selected focused row uses gold background");
                     Assert(ColorOf(row0.Background) == "#FFE0DFC6", "Paused row stays active when another row focused");
                     playButton.Focus();
                     double before = player.GetCurrentTime().TotalSeconds;
@@ -1957,7 +1982,7 @@ internal static class UiChecks
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     playButton.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(!((AudioTrack)row0.Item).IsActive && ColorOf(row0.Background) == "#FFFFFFFF", "Stopped unfocused row restores original background");
+                    Assert(!((AudioTrack)row0.Item).IsActive && ColorOf(row0.Background) == "#FFFFFFFF", "Stopped unselected row restores original background");
                     window.UpdateLayout();
                     string folder = Path.GetFullPath("docs/test-results");
                     Directory.CreateDirectory(folder);

@@ -17,6 +17,7 @@ internal sealed class PlayerController
     private bool navigating;
     private bool completionQueued;
     private AudioTrack? selectedTrack;
+    private bool multipleTracksSelected;
 
     public PlayerController(Dispatcher dispatcher, SettingsStore settingsStore, PlaylistStore playlistStore)
     {
@@ -93,14 +94,34 @@ internal sealed class PlayerController
     private void StartAnalysis(AudioTrack track)
         => Silence.StartAnalysis(track.FilePath, Settings.GetSilenceOptions());
 
-    public void SelectTrack(AudioTrack? track)
+    public void SelectTrack(AudioTrack? track, bool multiple = false)
     {
         selectedTrack = track;
+        multipleTracksSelected = multiple;
         RefreshSelectedCache();
     }
 
     private void RefreshSelectedCache()
-        => Silence.CheckTrimAvailability(selectedTrack?.FilePath, Settings.GetSilenceOptions());
+        => Silence.CheckTrimAvailability(multipleTracksSelected ? null : selectedTrack?.FilePath, Settings.GetSilenceOptions());
+
+    public async Task RemoveTracksAsync(IReadOnlyCollection<AudioTrack> removed)
+    {
+        if (removed.Count == 0 || Session.IsBusy || Session.IsClosing || Session.ModalDialogOpen || Silence.IsTrimming) return;
+        if (Session.LoadedTrack is AudioTrack loaded && removed.Contains(loaded))
+        {
+            await Session.RunActionAsync(async () =>
+            {
+                Silence.CancelAnalysis();
+                await Session.CloseTrackAsync();
+                Playlist.RemoveTracks(removed);
+            });
+        }
+        else
+        {
+            Playlist.RemoveTracks(removed);
+            FolderStateChanged?.Invoke();
+        }
+    }
 
     public void AddTrimmedOutput(string path)
         => Playlist.AddFile(path, Settings.GetExcludedFolderNames());
@@ -108,7 +129,7 @@ internal sealed class PlayerController
     public async Task TrimSelectedAsync(Action<SilenceTrimResult> report)
     {
         if (Silence.IsTrimming || Silence.IsAnalyzing || Session.IsClosing || !Silence.CanTrimSelected
-            || selectedTrack is not AudioTrack track) return;
+            || multipleTracksSelected || selectedTrack is not AudioTrack track) return;
         try
         {
             await Silence.TrimAsync(track.FilePath, Settings.GetSilenceOptions(), async result =>

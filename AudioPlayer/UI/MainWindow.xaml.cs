@@ -173,12 +173,39 @@ public partial class MainWindow : Window
     }
 
     private void TrackList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        => Controller.SelectTrack(TrackList.SelectedItem as AudioTrack);
+        => Controller.SelectTrack(TrackList.SelectedItem as AudioTrack, TrackList.SelectedItems.Count > 1);
+
+    private async void TrackList_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Delete || Keyboard.Modifiers != ModifierKeys.None || !TrackList.IsKeyboardFocusWithin) return;
+        e.Handled = true;
+        if (!e.IsRepeat) await RemoveSelectedTracksAsync();
+    }
+
+    internal async Task RemoveSelectedTracksAsync()
+    {
+        if (Session.IsBusy || Session.IsClosing || Session.ModalDialogOpen || Silence.IsTrimming) return;
+        var removed = TrackList.SelectedItems.OfType<AudioTrack>().ToArray();
+        if (removed.Length == 0) return;
+        int index = removed.Min(track => Playlist.Tracks.IndexOf(track));
+        int count = Playlist.Tracks.Count;
+        await Controller.RemoveTracksAsync(removed);
+        if (Session.IsClosing || Playlist.Tracks.Count == count) return;
+        TrackList.UnselectAll();
+        TrackList.Focus();
+        if (Playlist.Tracks.Count > 0)
+        {
+            var next = Playlist.Tracks[Math.Min(index, Playlist.Tracks.Count - 1)];
+            TrackList.SelectedItem = next;
+            TrackList.ScrollIntoView(next);
+            TrackList.CurrentCell = new DataGridCellInfo(next, TrackList.Columns[0]);
+        }
+    }
 
     private async void TrimButton_Click(object sender, RoutedEventArgs e)
     {
         if (Silence.IsTrimming || Silence.IsAnalyzing || Session.IsClosing || !Silence.CanTrimSelected) return;
-        if (TrackList.SelectedItem is not AudioTrack track) return;
+        if (TrackList.SelectedItems.Count != 1 || TrackList.SelectedItem is not AudioTrack track) return;
 
         var toast = ToastMessages.ShowTask(
             $"正在压缩 {Path.GetFileName(track.FilePath)} 的长静音，请等待裁剪完成。");

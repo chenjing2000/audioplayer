@@ -99,6 +99,13 @@ internal sealed class Playlist : IDisposable
         Save();
     }
 
+    public void RemoveTracks(IReadOnlyCollection<AudioTrack> removed)
+    {
+        bool changed = false;
+        foreach (var track in removed) changed |= tracks.Remove(track);
+        if (changed) Save();
+    }
+
     private void Save()
     {
         try { store.Save(RootFolder, tracks.Select(track => track.FilePath)); }
