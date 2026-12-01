@@ -28,7 +28,7 @@ internal static class UiChecks
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
-    public static Task<int> RunAsync(string audioFolder)
+    public static Task<int> RunAsync(string audioFolder, bool benchmarkProgress = false)
     {
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -59,9 +59,19 @@ internal static class UiChecks
                     double expectedLeft = Math.Round(workArea.Left + (workArea.Width - window.Width) / 2);
                     double expectedTop = Math.Round(workArea.Top + (workArea.Height - window.Height) / 2);
                     Assert(Math.Abs(window.Left - expectedLeft) < 0.01 && Math.Abs(window.Top - expectedTop) < 0.01, "Window starts centered with rounded coordinates");
-                    window.ShowInTaskbar = false; window.ShowActivated = false; window.Left = -20000; window.Top = -20000;
+                    window.ShowInTaskbar = false; window.ShowActivated = false;
+                    if (!benchmarkProgress) { window.Left = -20000; window.Top = -20000; }
                     window.Show();
                     if (window.Controller.Session.ActiveOperation is Task startupAction) await startupAction;
+                    if (benchmarkProgress)
+                    {
+                        await MeasureProgressTimerAsync(window, audioFolder);
+                        var benchmarkClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        window.Closed += (_, _) => benchmarkClosed.TrySetResult();
+                        window.Close();
+                        await benchmarkClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        return;
+                    }
                     // Exercise the same production gate independently of the window's
                     // asynchronous startup restoration. Verify the held command itself
                     // entered the gate, rather than observing an unrelated busy command.
@@ -2277,6 +2287,85 @@ internal static class UiChecks
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return done.Task;
+    }
+
+    // Opt-in only. Toggle the existing timer on the owning dispatcher while
+    // the production window is stationary; no production policy is changed.
+    private static async Task MeasureProgressTimerAsync(MainWindow window, string audioFolder)
+    {
+        var session = window.Controller.Session;
+        var timer = Field<DispatcherTimer>(window, "timer")!;
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        bool originalEnabled = timer.IsEnabled;
+        int ticks = 0;
+        EventHandler countTick = (_, _) => ticks++;
+        timer.Tick += countTick;
+        Console.WriteLine($"BENCHMARK | {Environment.OSVersion} | .NET {Environment.Version} | logical CPU {Environment.ProcessorCount}");
+        Console.WriteLine("P06 | visible stationary WPF window, reader closed, 20 s per round, ON/OFF/OFF/ON; process CPU includes all threads");
+
+        async Task MeasureStateAsync(string state, Func<bool> valid)
+        {
+            int round = 0;
+            foreach (bool enabled in new[] { true, false, false, true })
+            {
+                if (enabled) timer.Start();
+                else timer.Stop();
+                await Task.Delay(TimeSpan.FromSeconds(3));
+                if (!valid() || timer.IsEnabled != enabled)
+                    throw new InvalidOperationException("Progress benchmark state changed before measurement.");
+                int beforeTicks = ticks;
+                process.Refresh();
+                TimeSpan beforeCpu = process.TotalProcessorTime;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                await Task.Delay(TimeSpan.FromSeconds(20));
+                watch.Stop();
+                process.Refresh();
+                double cpuMs = (process.TotalProcessorTime - beforeCpu).TotalMilliseconds;
+                if (!valid() || timer.IsEnabled != enabled)
+                    throw new InvalidOperationException("Progress benchmark state changed during measurement.");
+                int delta = ticks - beforeTicks;
+                if (!enabled && delta != 0)
+                    throw new InvalidOperationException("Disabled progress timer still ticked.");
+                Console.WriteLine(FormattableString.Invariant(
+                    $"BENCHMARK | P06-{state} | round={++round} | timer={(enabled ? "on" : "off")} | elapsed-ms={watch.Elapsed.TotalMilliseconds:F3} | cpu-ms={cpuMs:F3} | ticks={delta} | ticks-per-second={delta / watch.Elapsed.TotalSeconds:F3} | one-core-percent={100 * cpuMs / watch.Elapsed.TotalMilliseconds:F4}"));
+            }
+        }
+
+        bool Stationary() => !session.IsBusy && !session.IsClosing && !session.IsDragging &&
+            session.PreviewPosition is null && !session.IsPlaying && session.LastError is null &&
+            !window.ScriptHost.HasWindow && window.IsVisible && window.WindowState == WindowState.Normal;
+        try
+        {
+            await MeasureStateAsync("idle", () => Stationary() && !session.IsLoaded);
+            if (WaveOut.DeviceCount == 0)
+            {
+                Console.WriteLine("SKIP P06-paused: no waveOut device available.");
+                return;
+            }
+
+            string source = Path.Combine(audioFolder, "progress-fixture.wav");
+            using (var writer = new WaveFileWriter(source, new WaveFormat(44100, 16, 1)))
+            {
+                byte[] silence = new byte[44100 * 2];
+                for (int i = 0; i < 20; i++) writer.Write(silence, 0, silence.Length);
+            }
+            await window.Controller.OpenFolderAsync(audioFolder);
+            await window.Controller.PlayAsync(window.Controller.Playlist.Tracks.Single());
+            await window.Controller.ToggleAsync();
+            await window.Controller.Silence.WaitForPendingAsync();
+            if (!Stationary() || !session.IsLoaded || !session.IsPaused)
+                throw new InvalidOperationException("Could not prepare a paused playback fixture.");
+            await Task.Delay(TimeSpan.FromSeconds(10)); // Allow transient analysis notifications to settle.
+            TimeSpan pausedPosition = session.Position;
+            await MeasureStateAsync("paused", () => Stationary() && session.IsLoaded &&
+                session.IsPaused && session.Position == pausedPosition);
+        }
+        finally
+        {
+            timer.Tick -= countTick;
+            if (originalEnabled) timer.Start();
+            else timer.Stop();
+        }
     }
 
     private static T? Field<T>(object instance, string name) where T : class

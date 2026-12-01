@@ -10,6 +10,14 @@ using PlayerEngine = global::AudioPlayer.Playback.PlaybackEngine;
 using NAudio.Wave;
 using System.IO;
 
+if (args.Contains("--benchmark-progress"))
+{
+    string folder = Path.Combine(Path.GetTempPath(), "audioplayer-progress-benchmark-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try { return await UiChecks.RunAsync(folder, benchmarkProgress: true); }
+    finally { Directory.Delete(folder, true); }
+}
+
 if (args.Contains("--benchmark-cuts"))
 {
     await PerformanceChecks.RunCutEligibilityAsync();
