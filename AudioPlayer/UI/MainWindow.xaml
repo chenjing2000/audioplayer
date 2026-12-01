@@ -120,7 +120,6 @@
                 </Style>
                 <Style TargetType="DataGridRow" BasedOn="{StaticResource NoFocusVisual}">
                     <Setter Property="BorderThickness" Value="0"/>
-                    <EventSetter Event="PreviewKeyDown" Handler="TrackRow_PreviewKeyDown"/>
                     <Setter Property="ToolTip">
                         <Setter.Value>
                             <ToolTip Background="{DynamicResource {x:Static SystemColors.InfoBrushKey}}"

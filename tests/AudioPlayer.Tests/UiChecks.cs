@@ -375,6 +375,19 @@ internal static class UiChecks
                         await AssertRemainingFocusAsync(keep);
                         Assert(File.Exists(firstRemoved.FilePath) && File.Exists(secondRemoved.FilePath), "Removed source audio remains on disk");
 
+                        // Exercise the Enter route without requiring a playback device.
+                        // The modal guard prevents playback; the actual restored focus must consume Enter.
+                        window.Controller.Session.ModalDialogOpen = true;
+                        try
+                        {
+                            var enter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Enter)
+                                { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                            ((UIElement)Keyboard.FocusedElement!).RaiseEvent(enter);
+                            Assert(enter.Handled && window.Controller.Session.LoadedTrack is null,
+                                "Restored focused row handles Enter without playback during modal guard");
+                        }
+                        finally { window.Controller.Session.ModalDialogOpen = false; }
+
                         list.UnselectAll();
                         Assert(Keyboard.FocusedElement is UIElement focused && RaiseDelete(focused).Handled &&
                             list.Items.Count == 118 && list.SelectedItems.Count == 0, "Delete with no selected tracks does nothing");

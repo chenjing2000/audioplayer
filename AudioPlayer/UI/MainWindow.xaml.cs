@@ -136,16 +136,6 @@ public partial class MainWindow : Window
             tooltip.MaxWidth = Math.Max(1, ActualWidth - 48);
     }
 
-    private async void TrackRow_PreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None) return;
-        if (sender is not DataGridRow row || !row.IsKeyboardFocusWithin) return;
-
-        e.Handled = true;
-        if (Session.IsBusy || Session.IsClosing || row.Item is not AudioTrack track) return;
-        await Controller.PlayAsync(track);
-    }
-
     private void CancelAnalysisToast()
     {
         if (analysisToast is not null) ToastMessages.CancelTask(analysisToast);
@@ -177,9 +167,21 @@ public partial class MainWindow : Window
 
     private async void TrackList_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Delete || Keyboard.Modifiers != ModifierKeys.None || !TrackList.IsKeyboardFocusWithin) return;
-        e.Handled = true;
-        if (!e.IsRepeat) await RemoveSelectedTracksAsync();
+        if (Keyboard.Modifiers != ModifierKeys.None || !TrackList.IsKeyboardFocusWithin) return;
+        if (e.Key == Key.Delete)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat) await RemoveSelectedTracksAsync();
+        }
+        else if (e.Key == Key.Enter &&
+            Keyboard.FocusedElement is DependencyObject focused &&
+            ItemsControl.ContainerFromElement(TrackList, focused) is DataGridRow row &&
+            row.IsKeyboardFocusWithin)
+        {
+            e.Handled = true;
+            if (Session.IsBusy || Session.IsClosing || Session.ModalDialogOpen || row.Item is not AudioTrack track) return;
+            await Controller.PlayAsync(track);
+        }
     }
 
     internal async Task RemoveSelectedTracksAsync()
