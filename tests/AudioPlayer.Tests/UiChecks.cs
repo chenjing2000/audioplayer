@@ -320,6 +320,92 @@ internal static class UiChecks
                                         $"Realized adjacent rows {index} and {neighbor} alternate");
                             }
                         }
+                        Assert(list.SelectionMode == DataGridSelectionMode.Extended && list.SelectionUnit == DataGridSelectionUnit.FullRow,
+                            "Playlist uses native extended full-row selection");
+                        ApplicationCommands.SelectAll.Execute(null, list);
+                        Assert(list.SelectedItems.Count == 120 && !trimButton.IsEnabled, "Native SelectAll includes virtualized tracks and disables trim");
+                        list.UnselectAll();
+                        var keep = (AudioTrack)list.Items[1];
+                        var firstRemoved = (AudioTrack)list.Items[0];
+                        var secondRemoved = (AudioTrack)list.Items[2];
+                        async Task<UIElement> FocusTrackAsync(AudioTrack track)
+                        {
+                            list.ScrollIntoView(track);
+                            list.UpdateLayout();
+                            list.CurrentCell = new DataGridCellInfo(track, list.Columns[0]);
+                            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                            var row = (DataGridRow)list.ItemContainerGenerator.ContainerFromItem(track);
+                            var cell = FindVisual<DataGridCell>(row)!;
+                            cell.Focus();
+                            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                            Assert(row.IsKeyboardFocusWithin, "Playlist test focuses the requested row");
+                            return cell;
+                        }
+                        KeyEventArgs RaiseDelete(UIElement target)
+                        {
+                            var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Delete)
+                                { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                            target.RaiseEvent(key);
+                            return key;
+                        }
+                        async Task AssertRemainingFocusAsync(AudioTrack expected)
+                        {
+                            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                            list.UpdateLayout();
+                            var row = (DataGridRow)list.ItemContainerGenerator.ContainerFromItem(expected);
+                            Assert(list.SelectedItems.Count == 1 && ReferenceEquals(list.SelectedItem, expected) &&
+                                ReferenceEquals(list.CurrentCell.Item, expected) && row.IsKeyboardFocusWithin,
+                                "Removal restores selected item, current cell and keyboard focus to the same row");
+                        }
+                        list.SelectedItem = firstRemoved;
+                        var deleteCell = await FocusTrackAsync(firstRemoved);
+                        list.SelectedItems.Add(secondRemoved);
+                        list.UpdateLayout();
+                        Assert(new[] { firstRemoved, secondRemoved }.All(track =>
+                            list.ItemContainerGenerator.ContainerFromItem(track) is DataGridRow row &&
+                            row.IsSelected && ColorOf(row.Background) == "#FFF2C867"),
+                            "Both selected rows use the existing gold background");
+                        playButton.Focus();
+                        Assert(!RaiseDelete(playButton).Handled && list.Items.Count == 120 && list.SelectedItems.Count == 2,
+                            "Delete outside the playlist does not remove selected audio");
+                        deleteCell = await FocusTrackAsync(firstRemoved);
+                        if (!list.SelectedItems.Contains(secondRemoved)) list.SelectedItems.Add(secondRemoved);
+                        Assert(RaiseDelete(deleteCell).Handled && list.Items.Count == 118,
+                            "Routed Delete removes nonadjacent selected rows");
+                        await AssertRemainingFocusAsync(keep);
+                        Assert(File.Exists(firstRemoved.FilePath) && File.Exists(secondRemoved.FilePath), "Removed source audio remains on disk");
+
+                        // Exercise the Enter route without requiring a playback device.
+                        // The modal guard prevents playback; the actual restored focus must consume Enter.
+                        window.Controller.Session.ModalDialogOpen = true;
+                        try
+                        {
+                            var enter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Enter)
+                                { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                            ((UIElement)Keyboard.FocusedElement!).RaiseEvent(enter);
+                            Assert(enter.Handled && window.Controller.Session.LoadedTrack is null,
+                                "Restored focused row handles Enter without playback during modal guard");
+                        }
+                        finally { window.Controller.Session.ModalDialogOpen = false; }
+
+                        list.UnselectAll();
+                        Assert(Keyboard.FocusedElement is UIElement focused && RaiseDelete(focused).Handled &&
+                            list.Items.Count == 118 && list.SelectedItems.Count == 0, "Delete with no selected tracks does nothing");
+                        var last = (AudioTrack)list.Items[list.Items.Count - 1];
+                        var previous = (AudioTrack)list.Items[list.Items.Count - 2];
+                        list.SelectedItem = last;
+                        deleteCell = await FocusTrackAsync(last);
+                        Assert(RaiseDelete(deleteCell).Handled && list.Items.Count == 117, "Delete removes the last selected row");
+                        await AssertRemainingFocusAsync(previous);
+
+                        ApplicationCommands.SelectAll.Execute(null, list);
+                        Assert(list.SelectedItems.Count == 117, "SelectAll includes all remaining tracks after deletion");
+                        Assert(Keyboard.FocusedElement is UIElement allFocused && RaiseDelete(allFocused).Handled &&
+                            list.Items.Count == 0 && list.SelectedItems.Count == 0 && list.IsKeyboardFocusWithin &&
+                            refreshButton.IsEnabled && !playButton.IsEnabled,
+                            "Routed Delete removes all selected rows, retains root and list focus, and disables play");
+                        await window.Controller.OpenFolderAsync(scrollFolder);
+                        Assert(list.Items.Count == 120, "Refresh restores removed audio");
                         await window.Controller.LoadFolderAsync(audioFolder);
                     }
                     finally { Directory.Delete(scrollFolder, true); }
@@ -351,6 +437,21 @@ internal static class UiChecks
                         Assert(trimButton.IsEnabled,
                             "Cached silence enables scissors even with a one-sample EOF rounding difference");
 
+                        string extraSource = Path.Combine(resultFolder, "extra.wav");
+                        File.Copy(source, extraSource);
+                        await window.Controller.LoadFolderAsync(resultFolder);
+                        var cachedTrack = list.Items.OfType<AudioTrack>().Single(t => t.FilePath == source);
+                        var extraTrack = list.Items.OfType<AudioTrack>().Single(t => t.FilePath == extraSource);
+                        list.SelectedItem = cachedTrack;
+                        if (window.Controller.Silence.SelectionTask is Task singleCheck) await singleCheck;
+                        Assert(trimButton.IsEnabled, "Single selected cached file is eligible for trim");
+                        list.SelectedItems.Add(extraTrack);
+                        Assert(!trimButton.IsEnabled, "Multiple selected tracks disable trim even with a valid cache");
+                        list.SelectedItems.Remove(extraTrack);
+                        if (window.Controller.Silence.SelectionTask is Task restoredCheck) await restoredCheck;
+                        Assert(trimButton.IsEnabled, "Returning to a single selection restores trim eligibility");
+                        File.Delete(extraSource);
+                        await window.Controller.LoadFolderAsync(resultFolder);
                         File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(5));
                         list.SelectedIndex = -1;
                         list.SelectedIndex = 0;
@@ -1722,6 +1823,78 @@ internal static class UiChecks
                             "Zero-duration automatic next file stops playback");
                         File.Delete(emptyModePath);
 
+                        using (var longWriter = new WaveFileWriter(firstModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
+                            longWriter.WriteSamples(new float[44100 * 12], 0, 44100 * 12);
+                        string thirdModePath = Path.Combine(modeFolder, "03.wav");
+                        File.Copy(secondModePath, thirdModePath);
+                        await window.Controller.LoadFolderAsync(modeFolder);
+                        await StartModeTrack(0);
+                        var retained = session.LoadedTrack;
+                        list.SelectedIndex = 1;
+                        await window.RemoveSelectedTracksAsync();
+                        Assert(ReferenceEquals(session.LoadedTrack, retained) && modePlayer.IsPlaying && list.Items.Count == 2 &&
+                            File.Exists(secondModePath), "Removing another track preserves the loaded audio and playback");
+                        await modePlayer.SeekAsync(modePlayer.GetDuration() - TimeSpan.FromMilliseconds(100));
+                        await WaitModeAsync(() => session.LoadedTrack?.FilePath == thirdModePath);
+                        Assert(session.LoadedTrack?.FilePath == thirdModePath,
+                            "Natural continuation skips the removed track and uses the remaining playlist");
+                        await window.Controller.LoadFolderAsync(modeFolder);
+                        await window.Controller.Silence.WaitForPendingAsync();
+                        File.Delete(thirdModePath);
+
+                        // Begin in Repeat All; cycle through all four modes and leave it unchanged.
+                        foreach (var mode in new[] { PlaybackMode.RepeatAll, PlaybackMode.PlayOne, PlaybackMode.RepeatOne, PlaybackMode.Sequential })
+                        {
+                            Assert(window.Controller.Settings.PlaybackMode == mode, "Removal test uses " + mode);
+                            await window.Controller.LoadFolderAsync(modeFolder);
+                            await StartModeTrack(0);
+                            Assert(modePlayer.IsPlaying && LoadedModeTrack(0), "Removal begins with a playing track in " + mode);
+                            await window.RemoveSelectedTracksAsync();
+                            await Task.Delay(150);
+                            Assert(!session.IsLoaded && session.LoadedTrack is null && !modePlayer.IsPlaying && list.Items.Count == 1 &&
+                                ((AudioTrack)list.SelectedItem).FilePath == secondModePath && session.NaturalCompletion is null &&
+                                File.Exists(firstModePath), "Removing the playing track stops without continuation in " + mode);
+                            modeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        }
+                        foreach (bool paused in new[] { true, false })
+                        {
+                            await window.Controller.LoadFolderAsync(modeFolder);
+                            await StartModeTrack(0);
+                            if (paused) await window.HandleShortcutAsync(Key.Space);
+                            else await session.StopAsync();
+                            list.SelectedIndex = 0;
+                            await window.RemoveSelectedTracksAsync();
+                            Assert(!session.IsLoaded && session.LoadedTrack is null && list.Items.Count == 1 &&
+                                ((AudioTrack)list.SelectedItem).FilePath == secondModePath && session.NaturalCompletion is null,
+                                "Removing " + (paused ? "paused" : "stopped") + " track unloads without starting the remaining track");
+                        }
+
+                        // Let WPF finish normal layout/focus restoration; never focus a row from this test.
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        list.UpdateLayout();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        var nextTrack = (AudioTrack)list.SelectedItem;
+                        var nextRow = list.ItemContainerGenerator.ContainerFromItem(nextTrack) as DataGridRow;
+                        string FocusState() => $"active={window.IsActive}, listEnabled={list.IsEnabled}, listFocus={list.IsKeyboardFocusWithin}, " +
+                            $"rowFocus={nextRow?.IsKeyboardFocusWithin}, focusedElement={Keyboard.FocusedElement?.GetType().Name ?? "null"}, " +
+                            $"selectedIndex={list.SelectedIndex}, currentCellMatches={ReferenceEquals(list.CurrentCell.Item, nextTrack)}, busy={session.IsBusy}";
+                        Assert(list.SelectedItems.Count == 1 && ReferenceEquals(list.CurrentCell.Item, nextTrack),
+                            "Loaded-track removal restores selection and current cell: " + FocusState());
+                        Assert(nextRow is not null, "Remaining row is realized: " + FocusState());
+                        Assert(list.IsKeyboardFocusWithin && nextRow!.IsKeyboardFocusWithin,
+                            "Loaded-track removal restores keyboard focus to remaining row: " + FocusState());
+                        Assert(Keyboard.FocusedElement is UIElement && Keyboard.Modifiers == ModifierKeys.None && !session.IsBusy,
+                            "Restored keyboard target is ready for unmodified Enter: " + FocusState());
+                        var nextEnter = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!, Environment.TickCount, Key.Enter)
+                            { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                        ((UIElement)Keyboard.FocusedElement!).RaiseEvent(nextEnter);
+                        Assert(nextEnter.Handled, "Restored focused row handles Enter: " + FocusState());
+                        if (session.ActiveOperation is Task enterAfterRemoval) await enterAfterRemoval;
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Assert(ReferenceEquals(session.LoadedTrack, nextTrack),
+                            $"Enter loads the remaining selected track: loaded={session.LoadedTrack?.FilePath ?? "null"}, expected={nextTrack.FilePath}, error={session.LastError?.Message ?? "none"}");
+                        Assert(modePlayer.IsPlaying,
+                            $"Enter starts playback of the restored focused row: state={modePlayer.PlaybackState}, position={modePlayer.GetCurrentTime()}, duration={modePlayer.GetDuration()}, error={session.LastError?.Message ?? "none"}");
                         modeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         string shortModePath = Path.Combine(modeFolder, "03.wav");
                         using (var shortWriter = new WaveFileWriter(shortModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
@@ -1845,19 +2018,20 @@ internal static class UiChecks
                     Assert(player.PlaybackState == PlaybackState.Playing, "Space opens selected track and plays");
                     playButton.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(ColorOf(row0.Background) == "#FFE0DFC6", "Playing row retains active color outside row focus");
+                    Assert(ColorOf(row0.Background) == "#FFF2C867", "Selected playing row retains gold outside row focus");
                     var markerCell = FindVisual<DataGridCell>(row0)!;
                     var playingMark = FindVisual<System.Windows.Shapes.Path>(markerCell)!;
                     Point markerPosition = playingMark.TransformToAncestor(markerCell).Transform(new Point(0, 0));
                     Assert(playingMark.Visibility == Visibility.Visible && Math.Abs(markerPosition.X - (markerCell.ActualWidth - playingMark.ActualWidth) / 2) < 1, "Playing triangle is horizontally centered");
                     await window.HandleShortcutAsync(Key.Space);
                     Assert(player.PlaybackState == PlaybackState.Paused, "Space pauses");
-                    Assert(((AudioTrack)row0.Item).IsPaused && ColorOf(row0.Background) == "#FFE0DFC6", "Paused row retains bars and active color");
+                    Assert(((AudioTrack)row0.Item).IsPaused && ColorOf(row0.Background) == "#FFF2C867", "Selected paused row retains bars and gold color");
                     Assert(playingMark.Visibility == Visibility.Collapsed && FindVisual<StackPanel>(markerCell)!.Visibility == Visibility.Visible, "Pause replaces triangle with two bars");
+                    list.SelectedIndex = 1;
                     var focusCell = FindVisual<DataGridCell>(row1)!;
                     focusCell.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(row1.IsKeyboardFocusWithin && ColorOf(row1.Background) == "#FFF2C867", "Focused row uses gold background");
+                    Assert(row1.IsKeyboardFocusWithin && ColorOf(row1.Background) == "#FFF2C867", "Selected focused row uses gold background");
                     Assert(ColorOf(row0.Background) == "#FFE0DFC6", "Paused row stays active when another row focused");
                     playButton.Focus();
                     double before = player.GetCurrentTime().TotalSeconds;
@@ -1957,7 +2131,7 @@ internal static class UiChecks
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     playButton.Focus();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(!((AudioTrack)row0.Item).IsActive && ColorOf(row0.Background) == "#FFFFFFFF", "Stopped unfocused row restores original background");
+                    Assert(!((AudioTrack)row0.Item).IsActive && ColorOf(row0.Background) == "#FFFFFFFF", "Stopped unselected row restores original background");
                     window.UpdateLayout();
                     string folder = Path.GetFullPath("docs/test-results");
                     Directory.CreateDirectory(folder);

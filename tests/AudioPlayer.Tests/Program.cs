@@ -909,6 +909,51 @@ try
         finally { Directory.Delete(root, true); File.Delete(savedPath); }
     });
 
+    Check("Playlist removal preserves files, saved selection and root; refresh restores removed paths", () =>
+    {
+        string root = Path.Combine(fixture, "playlist-removal");
+        string savedPath = Path.Combine(fixture, "removal.playlist.json");
+        var store = new PlaylistStore(savedPath);
+        var excluded = new HashSet<string>();
+        Directory.CreateDirectory(root);
+        string[] paths = new[] { "1.mp3", "2.mp3", "3.mp3", "4.new.mp3" }.Select(name => Path.Combine(root, name)).ToArray();
+        foreach (string path in paths) File.WriteAllText(path, "metadata fixture");
+        string scriptPath = Path.Combine(root, "script.json");
+        string cachePath = SilenceResultStore.GetPath(paths[0]);
+        Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+        File.WriteAllText(scriptPath, "{\"filetype\":\"script\"}");
+        File.WriteAllText(cachePath, "{\"ranges\":[]}");
+        var protectedFiles = paths.Append(scriptPath).Append(cachePath)
+            .ToDictionary(path => path, File.ReadAllBytes);
+        try
+        {
+            using var playlist = new Playlist(store);
+            Assert(playlist.LoadFolderAsync(root, excluded).GetAwaiter().GetResult());
+            var removed = new[] { playlist.Tracks[0], playlist.Tracks[2] };
+            playlist.RemoveTracks(removed);
+            Assert(playlist.Tracks.Select(t => t.FilePath).SequenceEqual(new[] { paths[1], paths[3] }));
+            Assert(store.Load()!.Files.SequenceEqual(new[] { paths[1], paths[3] }));
+            using var restored = new Playlist(store);
+            Assert(restored.RestoreAsync(excluded).GetAwaiter().GetResult());
+            Assert(restored.Tracks.Count == 2);
+            restored.RemoveTracks(restored.Tracks.ToArray());
+            Assert(restored.Tracks.Count == 0 && store.Load() is { Files.Length: 0 } empty && empty.RootFolder == root);
+            Assert(protectedFiles.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value)));
+            using var emptyRestored = new Playlist(store);
+            Assert(emptyRestored.RestoreAsync(excluded).GetAwaiter().GetResult());
+            Assert(emptyRestored.Tracks.Count == 0 && emptyRestored.RootFolder == root);
+            Assert(restored.LoadFolderAsync(root, excluded).GetAwaiter().GetResult() && restored.Tracks.Count == 4);
+            using (var locked = File.Open(savedPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var errors = new List<string>();
+                restored.Error += errors.Add;
+                restored.RemoveTracks(new[] { restored.Tracks[0] });
+                Assert(restored.Tracks.Count == 3 && errors.Count == 1 && store.Load()!.Files.SequenceEqual(paths));
+            }
+        }
+        finally { Directory.Delete(root, true); File.Delete(savedPath); }
+    });
+
     Check("Playlist module preserves saved state on cancellation and clears it on scan failure", () =>
     {
         string path = Path.Combine(fixture, "module-cancel.playlist.json");

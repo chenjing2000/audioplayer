@@ -78,11 +78,12 @@
                 Background="White" SizeChanged="PlaylistBorder_SizeChanged">
             <DataGrid x:Name="TrackList" AutoGenerateColumns="False" IsReadOnly="True"
                   CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False"
-                  CanUserReorderColumns="False" SelectionMode="Single" SelectionUnit="FullRow"
+                  CanUserReorderColumns="False" SelectionMode="Extended" SelectionUnit="FullRow"
                   HeadersVisibility="Column" RowHeaderWidth="0" GridLinesVisibility="Horizontal"
                   HorizontalGridLinesBrush="#EEF1F5" Background="White" BorderThickness="0"
                   RowHeight="25" ColumnHeaderHeight="32" AlternationCount="2"
-                  MouseDoubleClick="TrackList_MouseDoubleClick" SelectionChanged="TrackList_SelectionChanged">
+                  MouseDoubleClick="TrackList_MouseDoubleClick" SelectionChanged="TrackList_SelectionChanged"
+                  PreviewKeyDown="TrackList_PreviewKeyDown">
             <DataGrid.ColumnHeaderStyle>
                 <Style TargetType="DataGridColumnHeader" BasedOn="{StaticResource NoFocusVisual}">
                     <Setter Property="Background" Value="#EAF0F6"/>
@@ -119,7 +120,6 @@
                 </Style>
                 <Style TargetType="DataGridRow" BasedOn="{StaticResource NoFocusVisual}">
                     <Setter Property="BorderThickness" Value="0"/>
-                    <EventSetter Event="PreviewKeyDown" Handler="TrackRow_PreviewKeyDown"/>
                     <Setter Property="ToolTip">
                         <Setter.Value>
                             <ToolTip Background="{DynamicResource {x:Static SystemColors.InfoBrushKey}}"
@@ -145,7 +145,7 @@
                     <Style.Triggers>
                         <Trigger Property="AlternationIndex" Value="1"><Setter Property="Background" Value="#F0F0F0"/></Trigger>
                         <DataTrigger Binding="{Binding IsActive}" Value="True"><Setter Property="Background" Value="#E0DFC6"/></DataTrigger>
-                        <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="Background" Value="#F2C867"/></Trigger>
+                        <Trigger Property="IsSelected" Value="True"><Setter Property="Background" Value="#F2C867"/></Trigger>
                     </Style.Triggers>
                 </Style>
             </DataGrid.Resources>
