@@ -399,6 +399,53 @@ Check("Minimum threshold detects digital silence and very quiet samples", () =>
     Assert(Detect(Enumerable.Repeat(1e-8f, 400).ToArray(), settings: settings).Count == 1);
     Assert(Detect(Enumerable.Repeat(0.0001f, 400).ToArray(), settings: settings).Count == 0);
 });
+Check("RMS detector preserves strict threshold and floating-point boundary behavior", () =>
+{
+    int differences = 0;
+    void VerifyFrame(int thresholdDb, float[] frame)
+    {
+        double sum = 0;
+        foreach (float sample in frame) sum += (double)sample * sample;
+        double power = sum / frame.Length;
+        double rms = Math.Sqrt(power);
+        double db = rms == 0 ? double.NegativeInfinity : 20.0 * Math.Log10(rms);
+        bool expected = db < thresholdDb;
+        if ((power < Math.Pow(10.0, thresholdDb / 10.0)) != expected) differences++;
+
+        // Three PCM samples per 1 ms frame, repeated for exactly 50 ms.
+        var samples = Enumerable.Range(0, 50).SelectMany(_ => frame).ToArray();
+        var settings = new SilenceOptions(FrameMilliseconds: 1, MinimumSilenceMilliseconds: 50,
+            SilenceThresholdDb: thresholdDb);
+        var ranges = SilenceDetector.DetectSamples(new Samples(samples, 3000, 1, 2), settings);
+        Assert(expected
+            ? ranges.Count == 1 && ranges[0].Start == TimeSpan.Zero && ranges[0].End == TimeSpan.FromMilliseconds(50)
+            : ranges.Count == 0, "Legacy RMS classification changed at " + thresholdDb + " dBFS");
+    }
+
+    // Cover every allowed integer dB setting and adjacent binary32 amplitudes.
+    for (int threshold = -100; threshold <= 0; threshold++)
+    {
+        float center = (float)Math.Pow(10.0, threshold / 20.0);
+        foreach (float value in new[] { MathF.BitDecrement(center), center, MathF.BitIncrement(center) })
+            VerifyFrame(threshold, new[] { value, -value, value });
+    }
+
+    // Mixed binary32 sample frames constructed near the power threshold.
+    // Candidate power comparison can differ by rounding; do not require the
+    // same count of differences on every platform's math implementation.
+    VerifyFrame(-92, new[] { 4.350714880274609e-05f, 6.0412159719192005e-09f, 1.346502987234488e-12f });
+    VerifyFrame(-79, new[] { 0.0001943392853718251f, 6.719369594065938e-08f, 2.3079267663650427e-11f });
+    VerifyFrame(-19, new[] { 0.19433929026126862f, 5.1132879889337346e-05f, 9.073020112992936e-10f });
+    VerifyFrame(-16, new[] { 0.27451154589653015f, 6.414658128051087e-05f, 2.657837860908785e-08f });
+    VerifyFrame(-6, new[] { 0.8680817484855652f, 8.601812442066148e-05f, 1.600393062517469e-08f });
+    VerifyFrame(-100, new float[3]);
+    VerifyFrame(0, new[] { 1f, -1f, 1f });
+    Assert(SilenceDetector.DetectSamples(new Samples(Enumerable.Repeat(1f, 150).ToArray(), 3000, 1, 2),
+        new SilenceOptions(FrameMilliseconds: 1, MinimumSilenceMilliseconds: 50, SilenceThresholdDb: 0)).Count == 0,
+        "Equality at 0 dBFS is not silence");
+    Console.WriteLine($"RMS boundary probe: power comparison differs on {differences} of 310 frames (informational).");
+});
+
 Check("Cancel PCM silence scan", () =>
 {
     using var cancellation = new CancellationTokenSource();
