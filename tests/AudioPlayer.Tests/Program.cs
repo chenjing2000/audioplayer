@@ -272,6 +272,42 @@ Check("Settings initialize beside executable, persist and preserve invalid files
     finally { Directory.Delete(folder, true); }
 });
 
+Check("Settings require all five historical fields with exact names and keep optional defaults", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "required-settings-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var store = new SettingsStore(Path.Combine(folder, "player.settings.json"));
+        const string json = """{"FrameMilliseconds":10,"MinimumSilenceMilliseconds":300,"SilenceThresholdDb":-45,"NavigationToleranceMilliseconds":200,"AllowedSilenceSeconds":2.0}""";
+        foreach (string name in new[] { "FrameMilliseconds", "MinimumSilenceMilliseconds", "SilenceThresholdDb",
+            "NavigationToleranceMilliseconds", "AllowedSilenceSeconds" })
+        {
+            foreach (bool wrongCase in new[] { false, true })
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+                var value = node[name]!.DeepClone();
+                node.Remove(name);
+                if (wrongCase) node[name.ToLowerInvariant()] = value;
+                string invalid = node.ToJsonString();
+                File.WriteAllText(store.FilePath, invalid);
+                bool rejected = false;
+                try { store.LoadOrCreate(); }
+                catch (System.Text.Json.JsonException) { rejected = true; }
+                Assert(rejected && File.ReadAllText(store.FilePath) == invalid,
+                    "Missing or wrong-case required property must be rejected without rewriting: " + name);
+            }
+        }
+        File.WriteAllText(store.FilePath, json);
+        var settings = store.LoadOrCreate();
+        Assert(settings.BackwardStepSeconds == 5 && settings.ForwardStepSeconds == 4
+            && settings.ExcludedFolderNames == "" && settings.PlaybackMode == PlaybackMode.PlayOne
+            && settings.ScriptAppearance == new ScriptAppearance());
+        Assert(File.ReadAllText(store.FilePath) == json);
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("Settings save failure preserves original configuration", () =>
 {
     string folder = Path.Combine(AppContext.BaseDirectory, "readonly-settings-" + Guid.NewGuid().ToString("N"));

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using AudioPlayer.Playback;
 using AudioPlayer.Script;
 using AudioPlayer.Silence;
@@ -6,10 +7,15 @@ namespace AudioPlayer.Settings;
 
 public sealed class AppSettings
 {
+    [JsonRequired]
     public int FrameMilliseconds { get; set; } = SilenceOptions.DefaultFrameMilliseconds;
+    [JsonRequired]
     public int MinimumSilenceMilliseconds { get; set; } = SilenceOptions.DefaultMinimumSilenceMilliseconds;
+    [JsonRequired]
     public int SilenceThresholdDb { get; set; } = SilenceOptions.DefaultSilenceThresholdDb;
+    [JsonRequired]
     public int NavigationToleranceMilliseconds { get; set; } = SilenceOptions.DefaultNavigationToleranceMilliseconds;
+    [JsonRequired]
     public decimal AllowedSilenceSeconds { get; set; } = SilenceOptions.DefaultAllowedSilenceSeconds;
 
     public const int DefaultBackwardStepSeconds = 5;

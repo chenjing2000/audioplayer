@@ -388,6 +388,17 @@ internal static class UiChecks
                         }
                         finally { window.Controller.Session.ModalDialogOpen = false; }
 
+                        window.Controller.Session.ModalDialogOpen = true;
+                        try
+                        {
+                            await window.Controller.RemoveTracksAsync(new[] { keep });
+                            await window.RemoveSelectedTracksAsync();
+                            Assert(!window.Controller.CanRemoveTracks && list.Items.Count == 118
+                                && ReferenceEquals(list.SelectedItem, keep),
+                                "Modal guard preserves playlist through both removal entry points");
+                        }
+                        finally { window.Controller.Session.ModalDialogOpen = false; }
+
                         list.UnselectAll();
                         Assert(Keyboard.FocusedElement is UIElement focused && RaiseDelete(focused).Handled &&
                             list.Items.Count == 118 && list.SelectedItems.Count == 0, "Delete with no selected tracks does nothing");
@@ -444,12 +455,27 @@ internal static class UiChecks
                         var extraTrack = list.Items.OfType<AudioTrack>().Single(t => t.FilePath == extraSource);
                         list.SelectedItem = cachedTrack;
                         if (window.Controller.Silence.SelectionTask is Task singleCheck) await singleCheck;
-                        Assert(trimButton.IsEnabled, "Single selected cached file is eligible for trim");
+                        Assert(trimButton.IsEnabled && window.Controller.CanTrimSelected, "Single selected cached file is eligible for trim");
+                        var heldTrimGuard = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        Task busyTrimGuard = window.Controller.Session.RunActionAsync(() => heldTrimGuard.Task);
+                        try
+                        {
+                            bool reported = false;
+                            await window.Controller.TrimSelectedAsync(_ => reported = true);
+                            Assert(!trimButton.IsEnabled && !window.Controller.CanTrimSelected && !reported
+                                && !window.Controller.Silence.IsTrimming && Directory.GetFiles(resultFolder, "*.wav").Length == 2,
+                                "Busy command disables trim in both UI and controller");
+                        }
+                        finally
+                        {
+                            heldTrimGuard.TrySetResult();
+                            await busyTrimGuard;
+                        }
                         list.SelectedItems.Add(extraTrack);
-                        Assert(!trimButton.IsEnabled, "Multiple selected tracks disable trim even with a valid cache");
+                        Assert(!trimButton.IsEnabled && !window.Controller.CanTrimSelected, "Multiple selected tracks disable trim even with a valid cache");
                         list.SelectedItems.Remove(extraTrack);
                         if (window.Controller.Silence.SelectionTask is Task restoredCheck) await restoredCheck;
-                        Assert(trimButton.IsEnabled, "Returning to a single selection restores trim eligibility");
+                        Assert(trimButton.IsEnabled && window.Controller.CanTrimSelected, "Returning to a single selection restores trim eligibility");
                         File.Delete(extraSource);
                         await window.Controller.LoadFolderAsync(resultFolder);
                         File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(5));
@@ -1953,6 +1979,19 @@ internal static class UiChecks
                         string shortModePath = Path.Combine(modeFolder, "03.wav");
                         using (var shortWriter = new WaveFileWriter(shortModePath, WaveFormat.CreateIeeeFloatWaveFormat(44100, 1)))
                             shortWriter.WriteSamples(new float[44], 0, 44);
+                        await window.Controller.LoadFolderAsync(modeFolder);
+                        // A real stopped track has position zero. Switching between
+                        // different durations must update the total even at that same value.
+                        var firstDurationTrack = (AudioTrack)list.Items[0];
+                        var secondDurationTrack = (AudioTrack)list.Items[1];
+                        await session.LoadTrackAsync(firstDurationTrack);
+                        await session.StopAsync();
+                        Assert(slider.Value == 0 && timeText.Text == "00:00 / 00:12",
+                            "Stopped playback refreshes the first duration at zero position");
+                        await session.LoadTrackAsync(secondDurationTrack);
+                        await session.StopAsync();
+                        Assert(slider.Value == 0 && timeText.Text == "00:00 / 00:01",
+                            "Changed duration refreshes the time label at the same slider value");
                         await window.Controller.LoadFolderAsync(modeFolder);
                         for (int attempt = 0; attempt < 4; attempt++)
                         {

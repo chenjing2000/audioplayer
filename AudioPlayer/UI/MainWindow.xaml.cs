@@ -123,10 +123,8 @@ public partial class MainWindow : Window
     private async void TrackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (Session.IsBusy || Session.IsClosing || e.ChangedButton != MouseButton.Left) return;
-        DependencyObject? source = e.OriginalSource as DependencyObject;
-        while (source is not null && source is not DataGridRow)
-            source = VisualTreeHelper.GetParent(source);
-        if (source is DataGridRow row && row.Item is AudioTrack track)
+        if (e.OriginalSource is DependencyObject source &&
+            ItemsControl.ContainerFromElement(TrackList, source) is DataGridRow { Item: AudioTrack track })
             await Controller.PlayAsync(track);
     }
 
@@ -186,7 +184,7 @@ public partial class MainWindow : Window
 
     internal async Task RemoveSelectedTracksAsync()
     {
-        if (Session.IsBusy || Session.IsClosing || Session.ModalDialogOpen || Silence.IsTrimming) return;
+        if (!Controller.CanRemoveTracks) return;
         var removed = TrackList.SelectedItems.OfType<AudioTrack>().ToArray();
         if (removed.Length == 0) return;
         int index = removed.Min(track => Playlist.Tracks.IndexOf(track));
@@ -206,7 +204,7 @@ public partial class MainWindow : Window
 
     private async void TrimButton_Click(object sender, RoutedEventArgs e)
     {
-        if (Silence.IsTrimming || Silence.IsAnalyzing || Session.IsClosing || !Silence.CanTrimSelected) return;
+        if (!Controller.CanTrimSelected) return;
         if (TrackList.SelectedItems.Count != 1 || TrackList.SelectedItem is not AudioTrack track) return;
 
         var toast = ToastMessages.ShowTask(
@@ -334,7 +332,7 @@ public partial class MainWindow : Window
         SettingsButton.IsEnabled = available;
         PlaybackModeButton.IsEnabled = available && Controller.SettingsFileReady;
         RefreshButton.IsEnabled = available && !Silence.IsTrimming && Playlist.RootFolder is not null;
-        TrimButton.IsEnabled = !Session.IsClosing && !Session.IsBusy && !Silence.IsAnalyzing && !Silence.IsTrimming && Silence.CanTrimSelected;
+        TrimButton.IsEnabled = Controller.CanTrimSelected;
         TrackList.IsEnabled = available;
         PlayButton.IsEnabled = available && (Session.IsLoaded || Playlist.Tracks.Count > 0);
         StopButton.IsEnabled = available && Session.IsLoaded;
@@ -371,9 +369,12 @@ public partial class MainWindow : Window
         if (Session.IsBusy || Session.IsDragging) return;
         if (scriptVisible) SynchronizeScript();
         double duration = Session.Duration.TotalSeconds;
+        double previous = ProgressSlider.Value;
         ProgressSlider.Maximum = Math.Max(duration, 0.001);
         ProgressSlider.Value = Math.Min(Session.Position.TotalSeconds, duration);
-        UpdateTimeText();
+        // A changed value already updates the text synchronously. A stationary
+        // value still needs to reflect a new total duration.
+        if (ProgressSlider.Value == previous) UpdateTimeText();
     }
 
     private void SynchronizeScript(bool reconcile = false, double? committedTarget = null)

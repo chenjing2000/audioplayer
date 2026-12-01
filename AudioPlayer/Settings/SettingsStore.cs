@@ -38,21 +38,6 @@ internal sealed class SettingsStore
         string json = File.ReadAllText(FilePath);
         var settings = JsonSerializer.Deserialize<AppSettings>(json)
             ?? throw new JsonException("配置文件不能为 null。");
-        using (var document = JsonDocument.Parse(json))
-        {
-            foreach (string name in new[]
-            {
-                nameof(AppSettings.FrameMilliseconds),
-                nameof(AppSettings.MinimumSilenceMilliseconds),
-                nameof(AppSettings.SilenceThresholdDb),
-                nameof(AppSettings.NavigationToleranceMilliseconds),
-                nameof(AppSettings.AllowedSilenceSeconds)
-            })
-            {
-                if (!document.RootElement.TryGetProperty(name, out _))
-                    throw new JsonException("配置文件缺少必填参数：" + name);
-            }
-        }
         if (settings.ScriptAppearance is not null)
             settings.ScriptAppearance = settings.ScriptAppearance.NormalizeRemovedOptions();
         settings.Validate();
