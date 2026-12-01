@@ -572,6 +572,110 @@ Check("Silence tasks distinguish playing analysis from selected cache checks", (
     finally { Directory.Delete(folder, true); }
 });
 
+Check("Unreadable silence cache falls back to verified in-memory detection without overwriting it", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-cache-locked-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        Assert(SilenceResultStore.LoadOrDetect(source, options).Saved);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        using (var locked = File.Open(cache, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert(SilenceResultStore.TryLoadVerified(source, options) is null);
+            var tasks = new SilenceTasks();
+            SilenceAnalysisSummary? summary = null;
+            Exception? failure = null;
+            int starts = 0;
+            tasks.AnalysisStarted += _ => starts++;
+            tasks.AnalysisCompleted += result => summary = result;
+            tasks.AnalysisFailed += ex => failure = ex;
+            tasks.StartAnalysis(source, options);
+            tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+            Assert(failure is null && tasks.AnalysisReady && !tasks.IsAnalyzing && starts == 1
+                && summary is { Saved: false, RangeCount: 1, CutCount: 0 }
+                && tasks.FindNext(TimeSpan.Zero, 200) is not null,
+                "Locked cache must not disable valid in-memory navigation");
+            tasks.CheckTrimAvailability(source, options);
+            tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+            Assert(!tasks.CanTrimSelected);
+        }
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original), "Locked cache was modified");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1, "Temporary cache leaked");
+        Assert(SilenceResultStore.TryLoadVerified(source, options) is { FromCache: true });
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Source validation failure never becomes a cache-only save failure", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-source-invalid-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        var detected = SilenceResultStore.LoadOrDetect(source, options);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        void Reject()
+        {
+            bool rejected = false;
+            try { SilenceResultStore.TrySave(source, detected.Fingerprint, options, detected.Ranges, CancellationToken.None); }
+            catch (IOException) { rejected = true; }
+            Assert(rejected, "An unverifiable source must not yield an in-memory success");
+        }
+        // A source change after detection must not overwrite a previous result.
+        File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(4));
+        Reject();
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original));
+        File.Delete(source);
+        Reject();
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original));
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1);
+
+        // A failed cache staging operation must still validate the source.
+        Directory.Delete(Path.GetDirectoryName(cache)!, true);
+        File.WriteAllText(Path.GetDirectoryName(cache)!, "blocked");
+        Reject();
+        Assert(File.ReadAllText(Path.GetDirectoryName(cache)!) == "blocked");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Analysis uses its initial cache fingerprint and rejects a changed source before publishing", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-source-change-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        Assert(SilenceResultStore.LoadOrDetect(source, options).Saved);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        var tasks = new SilenceTasks();
+        Exception? failure = null;
+        int completed = 0;
+        tasks.AnalysisStarted += _ => File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(4));
+        tasks.AnalysisFailed += ex => failure = ex;
+        tasks.AnalysisCompleted += _ => completed++;
+        tasks.StartAnalysis(source, options with { FrameMilliseconds = 20 });
+        tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+        Assert(failure is IOException && completed == 0 && !tasks.AnalysisReady && !tasks.IsAnalyzing
+            && tasks.FindNext(TimeSpan.Zero, 200) is null);
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original), "Stale analysis overwrote old cache");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1);
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("Silence trim stays active through output commit", () =>
 {
     string folder = Path.Combine(Path.GetTempPath(), "silence-task-trim-" + Guid.NewGuid().ToString("N"));

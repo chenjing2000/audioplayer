@@ -61,8 +61,8 @@ internal sealed class SilenceTasks
         try
         {
             // Cache hits must not start a progress notification or run the detector.
-            SilenceAnalysis? cached = await Task.Run(
-                () => SilenceResultStore.TryLoadVerified(path, settings, cancellation.Token), cancellation.Token);
+            var (fingerprint, cached) = await Task.Run(
+                () => SilenceResultStore.InspectCache(path, settings, cancellation.Token), cancellation.Token);
             if (!IsCurrentAnalysis(cancellation)) return;
             SilenceAnalysis result;
             if (cached is not null) result = cached;
@@ -70,7 +70,7 @@ internal sealed class SilenceTasks
             {
                 AnalysisStarted?.Invoke(path);
                 result = await Task.Run(
-                    () => SilenceResultStore.LoadOrDetect(path, settings, cancellation.Token), cancellation.Token);
+                    () => SilenceResultStore.DetectAndSave(path, settings, fingerprint, cancellation.Token), cancellation.Token);
             }
             if (!IsCurrentAnalysis(cancellation)) return;
             ranges.Clear();
