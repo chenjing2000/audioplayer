@@ -916,8 +916,15 @@ try
         var store = new PlaylistStore(savedPath);
         var excluded = new HashSet<string>();
         Directory.CreateDirectory(root);
-        string[] paths = Enumerable.Range(1, 4).Select(i => Path.Combine(root, $"{i}.mp3")).ToArray();
+        string[] paths = new[] { "1.mp3", "2.mp3", "3.mp3", "4.new.mp3" }.Select(name => Path.Combine(root, name)).ToArray();
         foreach (string path in paths) File.WriteAllText(path, "metadata fixture");
+        string scriptPath = Path.Combine(root, "script.json");
+        string cachePath = SilenceResultStore.GetPath(paths[0]);
+        Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
+        File.WriteAllText(scriptPath, "{\"filetype\":\"script\"}");
+        File.WriteAllText(cachePath, "{\"ranges\":[]}");
+        var protectedFiles = paths.Append(scriptPath).Append(cachePath)
+            .ToDictionary(path => path, File.ReadAllBytes);
         try
         {
             using var playlist = new Playlist(store);
@@ -931,7 +938,10 @@ try
             Assert(restored.Tracks.Count == 2);
             restored.RemoveTracks(restored.Tracks.ToArray());
             Assert(restored.Tracks.Count == 0 && store.Load() is { Files.Length: 0 } empty && empty.RootFolder == root);
-            Assert(paths.All(path => File.ReadAllText(path) == "metadata fixture"));
+            Assert(protectedFiles.All(file => File.ReadAllBytes(file.Key).SequenceEqual(file.Value)));
+            using var emptyRestored = new Playlist(store);
+            Assert(emptyRestored.RestoreAsync(excluded).GetAwaiter().GetResult());
+            Assert(emptyRestored.Tracks.Count == 0 && emptyRestored.RootFolder == root);
             Assert(restored.LoadFolderAsync(root, excluded).GetAwaiter().GetResult() && restored.Tracks.Count == 4);
             using (var locked = File.Open(savedPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
