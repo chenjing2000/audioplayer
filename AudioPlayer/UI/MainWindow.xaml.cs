@@ -187,8 +187,15 @@ public partial class MainWindow : Window
         if (!Controller.CanRemoveTracks) return;
         var removed = TrackList.SelectedItems.OfType<AudioTrack>().ToArray();
         if (removed.Length == 0) return;
-        int index = removed.Min(track => Playlist.Tracks.IndexOf(track));
         int count = Playlist.Tracks.Count;
+        int index = 0;
+        if (removed.Length == 1)
+            index = Playlist.Tracks.IndexOf(removed[0]);
+        else if (removed.Length < count)
+        {
+            var selected = removed.ToHashSet();
+            while (index < count && !selected.Contains(Playlist.Tracks[index])) index++;
+        }
         await Controller.RemoveTracksAsync(removed);
         if (Session.IsClosing || Playlist.Tracks.Count == count) return;
         TrackList.UnselectAll();

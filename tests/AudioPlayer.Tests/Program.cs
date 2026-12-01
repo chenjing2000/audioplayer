@@ -1179,6 +1179,67 @@ try
         finally { Directory.Delete(root, true); File.Delete(savedPath); }
     });
 
+    Check("Playlist full removal clears once and rejects false full selections", () =>
+    {
+        string root = Path.Combine(fixture, "playlist-bulk");
+        string savedPath = Path.Combine(fixture, "bulk.playlist.json");
+        Directory.CreateDirectory(root);
+        string[] paths = Enumerable.Range(1, 8).Select(i => Path.Combine(root, i + ".mp3")).ToArray();
+        foreach (string path in paths) File.WriteAllText(path, "metadata fixture");
+        try
+        {
+            var store = new PlaylistStore(savedPath);
+            using var playlist = new Playlist(store);
+            Assert(playlist.LoadFolderAsync(root, new HashSet<string>()).GetAwaiter().GetResult());
+            var original = playlist.Tracks.ToArray();
+            var changes = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+            ((System.Collections.Specialized.INotifyCollectionChanged)playlist.Tracks).CollectionChanged +=
+                (_, e) => changes.Add(e.Action);
+
+            // Equal input count alone must not be interpreted as a full selection.
+            var falseFull = original.Take(6).Append(original[0]).Append(new AudioTrack { FilePath = paths[7] }).ToArray();
+            playlist.RemoveTracks(falseFull);
+            Assert(playlist.Tracks.SequenceEqual(original.Skip(6)) && store.Load()!.Files.SequenceEqual(paths.Skip(6)));
+            Assert(changes.Count == 6 && changes.All(action => action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove));
+
+            changes.Clear();
+            playlist.RemoveTracks(playlist.Tracks.Reverse().ToArray());
+            Assert(playlist.Tracks.Count == 0 && changes.SequenceEqual(new[] {
+                System.Collections.Specialized.NotifyCollectionChangedAction.Reset }));
+            Assert(store.Load() is { Files.Length: 0 } empty && empty.RootFolder == root);
+            Assert(paths.All(File.Exists), "Source media must remain after collection reset.");
+            changes.Clear();
+            string saved = File.ReadAllText(savedPath);
+            playlist.RemoveTracks(Array.Empty<AudioTrack>());
+            Assert(changes.Count == 0 && File.ReadAllText(savedPath) == saved);
+        }
+        finally { Directory.Delete(root, true); File.Delete(savedPath); }
+    });
+
+    Check("Cached relative sorting keys preserve natural path ordering", () =>
+    {
+        string root = Path.Combine(fixture, "sort-keys");
+        string[] names = { "chapter10/lesson2.mp3", "chapter2/lesson10.mp3", "chapter2/lesson02.mp3",
+            "chapter2/lesson2.mp3", "chapter2/lesson999999999999999999999999.mp3",
+            "chapter2/lesson1000000000000000000000000.mp3", "Chapter1/中文3.mp3", "Chapter1/中文12.mp3",
+            "root10.MP3", "root2.mp3", "root02.mp3", "课2/1.m4a", "课10/1.wav" };
+        string[] paths = names.Select(name => Path.GetFullPath(Path.Combine(root, name))).ToArray();
+        string[] expected = paths.ToArray();
+        Array.Sort(expected, (left, right) => AudioLibrary.ComparePaths(root, left, right));
+        try
+        {
+            foreach (string path in paths)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, "metadata fixture");
+            }
+            Assert(AudioLibrary.LoadPaths(root, paths.Reverse()).Select(t => t.FilePath).SequenceEqual(expected));
+            Assert(AudioLibrary.LoadFolder(root).Select(t => t.FilePath).SequenceEqual(expected));
+            Assert(AudioLibrary.LoadPaths(root, paths, restore: true).Select(t => t.FilePath).SequenceEqual(expected));
+        }
+        finally { Directory.Delete(root, true); }
+    });
+
     Check("Playlist module preserves saved state on cancellation and clears it on scan failure", () =>
     {
         string path = Path.Combine(fixture, "module-cancel.playlist.json");

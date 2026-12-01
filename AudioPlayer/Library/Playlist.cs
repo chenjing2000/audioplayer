@@ -101,6 +101,12 @@ internal sealed class Playlist : IDisposable
 
     public void RemoveTracks(IReadOnlyCollection<AudioTrack> removed)
     {
+        if (tracks.Count > 0 && removed.Count == tracks.Count && removed.ToHashSet().SetEquals(tracks))
+        {
+            tracks.Clear();
+            Save();
+            return;
+        }
         bool changed = false;
         foreach (var track in removed) changed |= tracks.Remove(track);
         if (changed) Save();
