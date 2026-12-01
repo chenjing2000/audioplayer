@@ -10,6 +10,12 @@ using PlayerEngine = global::AudioPlayer.Playback.PlaybackEngine;
 using NAudio.Wave;
 using System.IO;
 
+if (args.Contains("--benchmark-library"))
+{
+    await PerformanceChecks.RunLibraryAsync();
+    return 0;
+}
+
 if (args.Contains("--benchmark"))
 {
     await PerformanceChecks.RunAsync();

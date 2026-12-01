@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text.Json.Nodes;
+using AudioPlayer.Library;
 using AudioPlayer.Silence;
 using NAudio.Wave;
 
@@ -43,6 +44,75 @@ internal static class PerformanceChecks
         finally { Directory.Delete(folder, true); }
     }
 
+    internal static async Task RunLibraryAsync()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "audioplayer-library-benchmark-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string sample = Path.Combine(folder, "fixture.wav");
+            using (var writer = new WaveFileWriter(sample, new WaveFormat(8000, 16, 1)))
+                writer.Write(new byte[1600], 0, 1600);
+
+            Console.WriteLine($"BENCHMARK | {Environment.OSVersion} | .NET {Environment.Version} | logical CPU {Environment.ProcessorCount}");
+            Console.WriteLine("Release; generated 100 ms PCM16 WAV; 1 warm-up, 5 measured runs; elapsed milliseconds");
+            foreach (int count in new[] { 100, 1000, 10000 })
+            {
+                string root = Path.Combine(folder, "media-" + count);
+                Directory.CreateDirectory(root);
+                // Reverse insertion order, natural numeric names, nested folders.
+                for (int i = count; i >= 1; i--)
+                {
+                    string group = Path.Combine(root, "chapter" + ((i - 1) / 100 + 1));
+                    Directory.CreateDirectory(group);
+                    File.Copy(sample, Path.Combine(group, "lesson" + i + ".wav"));
+                }
+                var store = new PlaylistStore(Path.Combine(folder, "library-" + count + ".json"));
+                var excluded = new HashSet<string>();
+                List<AudioTrack> loaded = new();
+                string[] expected = Enumerable.Range(1, count).Select(i =>
+                    Path.Combine(root, "chapter" + ((i - 1) / 100 + 1), "lesson" + i + ".wav")).ToArray();
+
+                await MeasureAsync("B04-load-sort-" + count, () => { }, () =>
+                {
+                    loaded = AudioLibrary.LoadFolder(root);
+                    return Task.CompletedTask;
+                }, () =>
+                {
+                    if (!loaded.Select(t => t.FilePath).SequenceEqual(expected) || loaded.Any(t => t.LoadError is not null))
+                        throw new InvalidOperationException("Unexpected sorted library.");
+                });
+
+                using var playlist = new Playlist(store);
+                AudioTrack[] selected = Array.Empty<AudioTrack>();
+                foreach (bool all in new[] { true, false })
+                {
+                    await MeasureAsync($"B05-remove-{(all ? "all" : "half")}-{count}", () =>
+                    {
+                        if (!playlist.LoadFolderAsync(root, excluded).GetAwaiter().GetResult())
+                            throw new InvalidOperationException("Benchmark playlist load failed.");
+                        selected = all ? playlist.Tracks.ToArray() : playlist.Tracks.Where((_, i) => i % 2 == 0).ToArray();
+                    }, () =>
+                    {
+                        playlist.RemoveTracks(selected);
+                        return Task.CompletedTask;
+                    }, () =>
+                    {
+                        string[] remaining = all ? Array.Empty<string>() : expected.Where((_, i) => i % 2 != 0).ToArray();
+                        var snapshot = store.Load();
+                        if (playlist.RootFolder != root || snapshot is null || snapshot.RootFolder != root
+                            || !playlist.Tracks.Select(t => t.FilePath).SequenceEqual(remaining)
+                            || !snapshot.Files.SequenceEqual(remaining))
+                            throw new InvalidOperationException("Unexpected playlist removal.");
+                    });
+                }
+                if (Directory.EnumerateFiles(root, "*.wav", SearchOption.AllDirectories).Count() != count)
+                    throw new InvalidOperationException("Benchmark removed source files.");
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     private static void CreateWave(string path, int seconds)
     {
         const int rate = 48000;
@@ -75,10 +145,11 @@ internal static class PerformanceChecks
             throw new InvalidOperationException("Unexpected analysis result or notification.");
     }
 
-    private static async Task MeasureAsync(string name, Action prepare, Func<Task> run)
+    private static async Task MeasureAsync(string name, Action prepare, Func<Task> run, Action? verify = null)
     {
         prepare();
         await run();
+        verify?.Invoke();
         var values = new double[5];
         for (int i = 0; i < values.Length; i++)
         {
@@ -87,6 +158,7 @@ internal static class PerformanceChecks
             await run();
             watch.Stop();
             values[i] = watch.Elapsed.TotalMilliseconds;
+            verify?.Invoke();
         }
         double[] sorted = values.OrderBy(x => x).ToArray();
         string Format(double value) => value.ToString("F3", CultureInfo.InvariantCulture);
