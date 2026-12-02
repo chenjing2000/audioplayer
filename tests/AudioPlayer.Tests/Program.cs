@@ -10,6 +10,52 @@ using PlayerEngine = global::AudioPlayer.Playback.PlaybackEngine;
 using NAudio.Wave;
 using System.IO;
 
+if (args.Contains("--benchmark-reader"))
+{
+    string folder = Path.Combine(Path.GetTempPath(), "audioplayer-reader-benchmark-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try { return await UiChecks.RunAsync(folder, benchmarkReader: true); }
+    finally
+    {
+        // WebView2 can release its profile files shortly after the window closes.
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            try { Directory.Delete(folder, true); break; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 19) Console.WriteLine("Temporary benchmark directory still in use: " + folder);
+                else await Task.Delay(250);
+            }
+        }
+    }
+}
+
+if (args.Contains("--benchmark-progress"))
+{
+    string folder = Path.Combine(Path.GetTempPath(), "audioplayer-progress-benchmark-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try { return await UiChecks.RunAsync(folder, benchmarkProgress: true); }
+    finally { Directory.Delete(folder, true); }
+}
+
+if (args.Contains("--benchmark-cuts"))
+{
+    await PerformanceChecks.RunCutEligibilityAsync();
+    return 0;
+}
+
+if (args.Contains("--benchmark-library"))
+{
+    await PerformanceChecks.RunLibraryAsync();
+    return 0;
+}
+
+if (args.Contains("--benchmark"))
+{
+    await PerformanceChecks.RunAsync();
+    return 0;
+}
+
 int failures = 0;
 int passed = 0;
 void Check(string name, Action test)
@@ -266,6 +312,42 @@ Check("Settings initialize beside executable, persist and preserve invalid files
     finally { Directory.Delete(folder, true); }
 });
 
+Check("Settings require all five historical fields with exact names and keep optional defaults", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "required-settings-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var store = new SettingsStore(Path.Combine(folder, "player.settings.json"));
+        const string json = """{"FrameMilliseconds":10,"MinimumSilenceMilliseconds":300,"SilenceThresholdDb":-45,"NavigationToleranceMilliseconds":200,"AllowedSilenceSeconds":2.0}""";
+        foreach (string name in new[] { "FrameMilliseconds", "MinimumSilenceMilliseconds", "SilenceThresholdDb",
+            "NavigationToleranceMilliseconds", "AllowedSilenceSeconds" })
+        {
+            foreach (bool wrongCase in new[] { false, true })
+            {
+                var node = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsObject();
+                var value = node[name]!.DeepClone();
+                node.Remove(name);
+                if (wrongCase) node[name.ToLowerInvariant()] = value;
+                string invalid = node.ToJsonString();
+                File.WriteAllText(store.FilePath, invalid);
+                bool rejected = false;
+                try { store.LoadOrCreate(); }
+                catch (System.Text.Json.JsonException) { rejected = true; }
+                Assert(rejected && File.ReadAllText(store.FilePath) == invalid,
+                    "Missing or wrong-case required property must be rejected without rewriting: " + name);
+            }
+        }
+        File.WriteAllText(store.FilePath, json);
+        var settings = store.LoadOrCreate();
+        Assert(settings.BackwardStepSeconds == 5 && settings.ForwardStepSeconds == 4
+            && settings.ExcludedFolderNames == "" && settings.PlaybackMode == PlaybackMode.PlayOne
+            && settings.ScriptAppearance == new ScriptAppearance());
+        Assert(File.ReadAllText(store.FilePath) == json);
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("Settings save failure preserves original configuration", () =>
 {
     string folder = Path.Combine(AppContext.BaseDirectory, "readonly-settings-" + Guid.NewGuid().ToString("N"));
@@ -345,6 +427,53 @@ Check("Minimum threshold detects digital silence and very quiet samples", () =>
     Assert(Detect(Enumerable.Repeat(1e-8f, 400).ToArray(), settings: settings).Count == 1);
     Assert(Detect(Enumerable.Repeat(0.0001f, 400).ToArray(), settings: settings).Count == 0);
 });
+Check("RMS detector preserves strict threshold and floating-point boundary behavior", () =>
+{
+    int differences = 0;
+    void VerifyFrame(int thresholdDb, float[] frame)
+    {
+        double sum = 0;
+        foreach (float sample in frame) sum += (double)sample * sample;
+        double power = sum / frame.Length;
+        double rms = Math.Sqrt(power);
+        double db = rms == 0 ? double.NegativeInfinity : 20.0 * Math.Log10(rms);
+        bool expected = db < thresholdDb;
+        if ((power < Math.Pow(10.0, thresholdDb / 10.0)) != expected) differences++;
+
+        // Three PCM samples per 1 ms frame, repeated for exactly 50 ms.
+        var samples = Enumerable.Range(0, 50).SelectMany(_ => frame).ToArray();
+        var settings = new SilenceOptions(FrameMilliseconds: 1, MinimumSilenceMilliseconds: 50,
+            SilenceThresholdDb: thresholdDb);
+        var ranges = SilenceDetector.DetectSamples(new Samples(samples, 3000, 1, 2), settings);
+        Assert(expected
+            ? ranges.Count == 1 && ranges[0].Start == TimeSpan.Zero && ranges[0].End == TimeSpan.FromMilliseconds(50)
+            : ranges.Count == 0, "Legacy RMS classification changed at " + thresholdDb + " dBFS");
+    }
+
+    // Cover every allowed integer dB setting and adjacent binary32 amplitudes.
+    for (int threshold = -100; threshold <= 0; threshold++)
+    {
+        float center = (float)Math.Pow(10.0, threshold / 20.0);
+        foreach (float value in new[] { MathF.BitDecrement(center), center, MathF.BitIncrement(center) })
+            VerifyFrame(threshold, new[] { value, -value, value });
+    }
+
+    // Mixed binary32 sample frames constructed near the power threshold.
+    // Candidate power comparison can differ by rounding; do not require the
+    // same count of differences on every platform's math implementation.
+    VerifyFrame(-92, new[] { 4.350714880274609e-05f, 6.0412159719192005e-09f, 1.346502987234488e-12f });
+    VerifyFrame(-79, new[] { 0.0001943392853718251f, 6.719369594065938e-08f, 2.3079267663650427e-11f });
+    VerifyFrame(-19, new[] { 0.19433929026126862f, 5.1132879889337346e-05f, 9.073020112992936e-10f });
+    VerifyFrame(-16, new[] { 0.27451154589653015f, 6.414658128051087e-05f, 2.657837860908785e-08f });
+    VerifyFrame(-6, new[] { 0.8680817484855652f, 8.601812442066148e-05f, 1.600393062517469e-08f });
+    VerifyFrame(-100, new float[3]);
+    VerifyFrame(0, new[] { 1f, -1f, 1f });
+    Assert(SilenceDetector.DetectSamples(new Samples(Enumerable.Repeat(1f, 150).ToArray(), 3000, 1, 2),
+        new SilenceOptions(FrameMilliseconds: 1, MinimumSilenceMilliseconds: 50, SilenceThresholdDb: 0)).Count == 0,
+        "Equality at 0 dBFS is not silence");
+    Console.WriteLine($"RMS boundary probe: power comparison differs on {differences} of 310 frames (informational).");
+});
+
 Check("Cancel PCM silence scan", () =>
 {
     using var cancellation = new CancellationTokenSource();
@@ -566,6 +695,110 @@ Check("Silence tasks distinguish playing analysis from selected cache checks", (
     finally { Directory.Delete(folder, true); }
 });
 
+Check("Unreadable silence cache falls back to verified in-memory detection without overwriting it", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-cache-locked-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        Assert(SilenceResultStore.LoadOrDetect(source, options).Saved);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        using (var locked = File.Open(cache, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert(SilenceResultStore.TryLoadVerified(source, options) is null);
+            var tasks = new SilenceTasks();
+            SilenceAnalysisSummary? summary = null;
+            Exception? failure = null;
+            int starts = 0;
+            tasks.AnalysisStarted += _ => starts++;
+            tasks.AnalysisCompleted += result => summary = result;
+            tasks.AnalysisFailed += ex => failure = ex;
+            tasks.StartAnalysis(source, options);
+            tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+            Assert(failure is null && tasks.AnalysisReady && !tasks.IsAnalyzing && starts == 1
+                && summary is { Saved: false, RangeCount: 1, CutCount: 0 }
+                && tasks.FindNext(TimeSpan.Zero, 200) is not null,
+                "Locked cache must not disable valid in-memory navigation");
+            tasks.CheckTrimAvailability(source, options);
+            tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+            Assert(!tasks.CanTrimSelected);
+        }
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original), "Locked cache was modified");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1, "Temporary cache leaked");
+        Assert(SilenceResultStore.TryLoadVerified(source, options) is { FromCache: true });
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Source validation failure never becomes a cache-only save failure", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-source-invalid-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        var detected = SilenceResultStore.LoadOrDetect(source, options);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        void Reject()
+        {
+            bool rejected = false;
+            try { SilenceResultStore.TrySave(source, detected.Fingerprint, options, detected.Ranges, CancellationToken.None); }
+            catch (IOException) { rejected = true; }
+            Assert(rejected, "An unverifiable source must not yield an in-memory success");
+        }
+        // A source change after detection must not overwrite a previous result.
+        File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(4));
+        Reject();
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original));
+        File.Delete(source);
+        Reject();
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original));
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1);
+
+        // A failed cache staging operation must still validate the source.
+        Directory.Delete(Path.GetDirectoryName(cache)!, true);
+        File.WriteAllText(Path.GetDirectoryName(cache)!, "blocked");
+        Reject();
+        Assert(File.ReadAllText(Path.GetDirectoryName(cache)!) == "blocked");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Analysis uses its initial cache fingerprint and rejects a changed source before publishing", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "silence-source-change-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        Assert(SilenceResultStore.LoadOrDetect(source, options).Saved);
+        string cache = SilenceResultStore.GetPath(source);
+        byte[] original = File.ReadAllBytes(cache);
+        var tasks = new SilenceTasks();
+        Exception? failure = null;
+        int completed = 0;
+        tasks.AnalysisStarted += _ => File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddSeconds(4));
+        tasks.AnalysisFailed += ex => failure = ex;
+        tasks.AnalysisCompleted += _ => completed++;
+        tasks.StartAnalysis(source, options with { FrameMilliseconds = 20 });
+        tasks.WaitForPendingAsync().GetAwaiter().GetResult();
+        Assert(failure is IOException && completed == 0 && !tasks.AnalysisReady && !tasks.IsAnalyzing
+            && tasks.FindNext(TimeSpan.Zero, 200) is null);
+        Assert(File.ReadAllBytes(cache).SequenceEqual(original), "Stale analysis overwrote old cache");
+        Assert(Directory.GetFiles(Path.GetDirectoryName(cache)!).Length == 1);
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("Silence trim stays active through output commit", () =>
 {
     string folder = Path.Combine(Path.GetTempPath(), "silence-task-trim-" + Guid.NewGuid().ToString("N"));
@@ -619,16 +852,18 @@ Check("Trim WAV output is separately saved, validated, and never overwritten", (
     {
         float[] input = Signal(100, 7000, 100);
         WaveFileWriter.CreateWaveFile16(source, new Samples(input, 1000, 1, int.MaxValue));
-        long originalLength = new FileInfo(source).Length;
+        byte[] original = File.ReadAllBytes(source);
         SilenceTrimResult trimmed = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(trimmed.TrimmedRangeCount == 1 && Math.Abs(trimmed.RemovedDuration.TotalSeconds - 5) < 0.01);
         Assert(trimmed.OutputPath == Path.Combine(folder, "sample.new.wav"));
-        Assert(new FileInfo(source).Length == originalLength, "Original source modified");
+        Assert(File.ReadAllBytes(source).SequenceEqual(original), "Original source modified");
         using (var output = new AudioFileReader(trimmed.OutputPath))
             Assert(Math.Abs(output.TotalTime.TotalSeconds - 2.2) < 0.02);
         Assert(trimmed.OutputSilenceSaved, "Re-encoded output must have its own silence result");
         Assert(File.Exists(SilenceResultStore.GetPath(source)), "Source has independent silent_segments.json");
         Assert(File.Exists(SilenceResultStore.GetPath(trimmed.OutputPath)), "Output has independent silent_segments.json");
+        byte[] firstOutput = File.ReadAllBytes(trimmed.OutputPath);
+        byte[] firstCache = File.ReadAllBytes(SilenceResultStore.GetPath(trimmed.OutputPath));
         var second = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         var third = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(second.OutputPath == Path.Combine(folder, "sample.new (1).wav"));
@@ -639,9 +874,80 @@ Check("Trim WAV output is separately saved, validated, and never overwritten", (
         var reusedSlot = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(reusedSlot.OutputPath == second.OutputPath && reusedSlot.OutputSilenceSaved,
             "Smallest available numbered slot is used without preserving stale coordinates");
+        Assert(File.ReadAllBytes(source).SequenceEqual(original), "Repeated trim changed original audio");
+        Assert(File.ReadAllBytes(trimmed.OutputPath).SequenceEqual(firstOutput)
+            && File.ReadAllBytes(SilenceResultStore.GetPath(trimmed.OutputPath)).SequenceEqual(firstCache),
+            "Repeated trim overwrote existing audio or its cache");
     }
     finally { Directory.Delete(folder, true); }
 });
+Check("Trim commit honors cancellation and preserves occupied names and committed files", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "trim-commit-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        string occupied = Path.Combine(folder, "lesson.new.wav");
+        string temporary = Path.Combine(folder, ".lesson.new." + Guid.NewGuid().ToString("N") + ".wav");
+        string next = Path.Combine(folder, "lesson.new (1).wav");
+        byte[] original = [1, 2, 3, 4], existing = [5, 6, 7, 8], output = [9, 10, 11, 12];
+        File.WriteAllBytes(source, original);
+        File.WriteAllBytes(occupied, existing);
+        File.WriteAllBytes(temporary, output);
+
+        using (var canceled = new CancellationTokenSource())
+        {
+            canceled.Cancel();
+            bool rejected = false;
+            try { SilenceTrimmer.CommitOutput(temporary, folder, "lesson", ".wav", canceled.Token); }
+            catch (OperationCanceledException) { rejected = true; }
+            Assert(rejected && !File.Exists(next) && File.ReadAllBytes(temporary).SequenceEqual(output),
+                "Canceled commit must not move the staged file");
+            Assert(File.ReadAllBytes(source).SequenceEqual(original) && File.ReadAllBytes(occupied).SequenceEqual(existing));
+        }
+
+        using var active = new CancellationTokenSource();
+        Assert(SilenceTrimmer.CommitOutput(temporary, folder, "lesson", ".wav", active.Token) == next);
+        active.Cancel();
+        Assert(!File.Exists(temporary) && File.ReadAllBytes(next).SequenceEqual(output)
+            && File.ReadAllBytes(source).SequenceEqual(original) && File.ReadAllBytes(occupied).SequenceEqual(existing),
+            "Successful commit must preserve the original and occupied destination");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("Canceled trim leaves original audio and existing output untouched", () =>
+{
+    string folder = Path.Combine(Path.GetTempPath(), "trim-cancel-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        string source = Path.Combine(folder, "lesson.wav");
+        WaveFileWriter.CreateWaveFile16(source, new Samples(Signal(100, 4500, 100), 1000, 1, int.MaxValue));
+        var options = new SilenceOptions();
+        var existing = SilenceTrimmer.TrimAsync(source, options).GetAwaiter().GetResult();
+        byte[] original = File.ReadAllBytes(source);
+        byte[] output = File.ReadAllBytes(existing.OutputPath);
+        string sourceCache = SilenceResultStore.GetPath(source);
+        string outputCache = SilenceResultStore.GetPath(existing.OutputPath);
+        byte[] originalCache = File.ReadAllBytes(sourceCache), existingCache = File.ReadAllBytes(outputCache);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        bool rejected = false;
+        try { SilenceTrimmer.TrimAsync(source, options, cancellation.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { rejected = true; }
+        Assert(rejected && Directory.GetFiles(folder).Length == 2
+            && Directory.GetFiles(Path.GetDirectoryName(sourceCache)!).Length == 2);
+        Assert(File.ReadAllBytes(source).SequenceEqual(original)
+            && File.ReadAllBytes(existing.OutputPath).SequenceEqual(output)
+            && File.ReadAllBytes(sourceCache).SequenceEqual(originalCache)
+            && File.ReadAllBytes(outputCache).SequenceEqual(existingCache),
+            "Canceled trim changed previously committed files");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
 Check("FFmpeg concat list retains original time ranges and escapes apostrophes", () =>
 {
     var cuts = new List<SilenceCut>
@@ -692,6 +998,52 @@ Check("Trim plan keeps equal sides and drops only middle", () =>
     Assert(SilenceTrimmer.PlanCuts(silence, 1000, 7.000m).Count == 0);
     Assert(SilenceTrimmer.PlanCuts(silence, 1000, 8.000m).Count == 0);
 });
+Check("Trim eligibility shares exact frame rounding and full range validation", () =>
+{
+    SilenceRange Range(long start, long end) => new()
+    {
+        Start = TimeSpan.FromTicks(start), End = TimeSpan.FromTicks(end)
+    };
+    // For 1000 Hz, one sample is 10000 ticks. Away-from-zero rounding
+    // at each endpoint determines whether a cut is strictly longer.
+    var cases = new[]
+    {
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20000000) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20004999) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20005000) }, Rate: 1000, Allowed: 2m, Expected: true),
+        (Ranges: new[] { Range(5000, 20005000) }, Rate: 1000, Allowed: 2m, Expected: false),
+        (Ranges: new[] { Range(0, 20005000) }, Rate: 1000, Allowed: 2.0005m, Expected: false),
+        (Ranges: new[] { Range(0, 20015000) }, Rate: 1000, Allowed: 2.0005m, Expected: true),
+        (Ranges: new[] { Range(0, 30000000), Range(30000000, 31000000) }, Rate: 44100, Allowed: 2m, Expected: true),
+        (Ranges: new[] { Range(0, 30000000) }, Rate: 48000, Allowed: decimal.MaxValue, Expected: false),
+    };
+    foreach (var item in cases)
+    {
+        bool eligible = SilenceTrimmer.HasCuts(item.Ranges, item.Rate, item.Allowed);
+        Assert(eligible == item.Expected
+            && eligible == (SilenceTrimmer.PlanCuts(item.Ranges, item.Rate, item.Allowed).Count > 0));
+    }
+
+    Type? Failure(Action action)
+    {
+        try { action(); return null; }
+        catch (Exception ex) { return ex.GetType(); }
+    }
+    var invalid = new[]
+    {
+        (Ranges: new[] { Range(0, 30000000), Range(29000000, 40000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: new[] { Range(0, 30000000), Range(40000000, 35000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: new[] { Range(-10000, 30000000) }, Rate: 1000, Allowed: 2m, Error: typeof(InvalidDataException)),
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 0, Allowed: 2m, Error: typeof(ArgumentOutOfRangeException)),
+        (Ranges: Array.Empty<SilenceRange>(), Rate: 1000, Allowed: 0m, Error: typeof(ArgumentOutOfRangeException)),
+        (Ranges: new[] { Range(0, TimeSpan.MaxValue.Ticks) }, Rate: int.MaxValue, Allowed: 2m, Error: typeof(OverflowException)),
+    };
+    foreach (var item in invalid)
+        Assert(Failure(() => SilenceTrimmer.HasCuts(item.Ranges, item.Rate, item.Allowed)) == item.Error
+            && Failure(() => SilenceTrimmer.PlanCuts(item.Ranges, item.Rate, item.Allowed)) == item.Error);
+});
+
 Check("Trim output keeps all speech and frame count", () =>
 {
     const int rate = 1000;
@@ -954,6 +1306,67 @@ try
         finally { Directory.Delete(root, true); File.Delete(savedPath); }
     });
 
+    Check("Playlist full removal clears once and rejects false full selections", () =>
+    {
+        string root = Path.Combine(fixture, "playlist-bulk");
+        string savedPath = Path.Combine(fixture, "bulk.playlist.json");
+        Directory.CreateDirectory(root);
+        string[] paths = Enumerable.Range(1, 8).Select(i => Path.Combine(root, i + ".mp3")).ToArray();
+        foreach (string path in paths) File.WriteAllText(path, "metadata fixture");
+        try
+        {
+            var store = new PlaylistStore(savedPath);
+            using var playlist = new Playlist(store);
+            Assert(playlist.LoadFolderAsync(root, new HashSet<string>()).GetAwaiter().GetResult());
+            var original = playlist.Tracks.ToArray();
+            var changes = new List<System.Collections.Specialized.NotifyCollectionChangedAction>();
+            ((System.Collections.Specialized.INotifyCollectionChanged)playlist.Tracks).CollectionChanged +=
+                (_, e) => changes.Add(e.Action);
+
+            // Equal input count alone must not be interpreted as a full selection.
+            var falseFull = original.Take(6).Append(original[0]).Append(new AudioTrack { FilePath = paths[7] }).ToArray();
+            playlist.RemoveTracks(falseFull);
+            Assert(playlist.Tracks.SequenceEqual(original.Skip(6)) && store.Load()!.Files.SequenceEqual(paths.Skip(6)));
+            Assert(changes.Count == 6 && changes.All(action => action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove));
+
+            changes.Clear();
+            playlist.RemoveTracks(playlist.Tracks.Reverse().ToArray());
+            Assert(playlist.Tracks.Count == 0 && changes.SequenceEqual(new[] {
+                System.Collections.Specialized.NotifyCollectionChangedAction.Reset }));
+            Assert(store.Load() is { Files.Length: 0 } empty && empty.RootFolder == root);
+            Assert(paths.All(File.Exists), "Source media must remain after collection reset.");
+            changes.Clear();
+            string saved = File.ReadAllText(savedPath);
+            playlist.RemoveTracks(Array.Empty<AudioTrack>());
+            Assert(changes.Count == 0 && File.ReadAllText(savedPath) == saved);
+        }
+        finally { Directory.Delete(root, true); File.Delete(savedPath); }
+    });
+
+    Check("Cached relative sorting keys preserve natural path ordering", () =>
+    {
+        string root = Path.Combine(fixture, "sort-keys");
+        string[] names = { "chapter10/lesson2.mp3", "chapter2/lesson10.mp3", "chapter2/lesson02.mp3",
+            "chapter2/lesson2.mp3", "chapter2/lesson999999999999999999999999.mp3",
+            "chapter2/lesson1000000000000000000000000.mp3", "Chapter1/中文3.mp3", "Chapter1/中文12.mp3",
+            "root10.MP3", "root2.mp3", "root02.mp3", "课2/1.m4a", "课10/1.wav" };
+        string[] paths = names.Select(name => Path.GetFullPath(Path.Combine(root, name))).ToArray();
+        string[] expected = paths.ToArray();
+        Array.Sort(expected, (left, right) => AudioLibrary.ComparePaths(root, left, right));
+        try
+        {
+            foreach (string path in paths)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, "metadata fixture");
+            }
+            Assert(AudioLibrary.LoadPaths(root, paths.Reverse()).Select(t => t.FilePath).SequenceEqual(expected));
+            Assert(AudioLibrary.LoadFolder(root).Select(t => t.FilePath).SequenceEqual(expected));
+            Assert(AudioLibrary.LoadPaths(root, paths, restore: true).Select(t => t.FilePath).SequenceEqual(expected));
+        }
+        finally { Directory.Delete(root, true); }
+    });
+
     Check("Playlist module preserves saved state on cancellation and clears it on scan failure", () =>
     {
         string path = Path.Combine(fixture, "module-cancel.playlist.json");
@@ -1178,10 +1591,14 @@ if (!string.IsNullOrWhiteSpace(realTrimInput))
     Check("Real WAV/MP3/M4A trim retains its source and output format", () =>
     {
         string source = Path.GetFullPath(realTrimInput);
-        long initialLength = new FileInfo(source).Length;
+        byte[] originalHash;
+        using (var input = File.OpenRead(source))
+            originalHash = System.Security.Cryptography.SHA256.HashData(input);
         SilenceTrimResult trim = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(File.Exists(source) && File.Exists(trim.OutputPath));
-        Assert(new FileInfo(source).Length == initialLength, "Original test input was changed");
+        using (var input = File.OpenRead(source))
+            Assert(System.Security.Cryptography.SHA256.HashData(input).SequenceEqual(originalHash),
+                "Original test input content was changed");
         Assert(Path.GetExtension(trim.OutputPath).Equals(Path.GetExtension(source), StringComparison.OrdinalIgnoreCase));
         Assert(trim.TrimmedRangeCount > 0, "Real trimming input must contain compressible silence");
         Assert(trim.RemovedDuration >= TimeSpan.Zero);
@@ -1282,12 +1699,6 @@ if (args.Contains("--ui"))
         Directory.CreateDirectory(uiFixture);
         try
         {
-            if (sampleMp3 is not null)
-            {
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "01.mp3"));
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "02.mp3"));
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "03.mp3"));
-            }
             failures += await UiChecks.RunAsync(uiFixture);
         }
         finally

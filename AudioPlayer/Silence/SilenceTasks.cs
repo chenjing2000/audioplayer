@@ -32,10 +32,10 @@ internal sealed class SilenceTasks
     public void CancelAnalysis()
     {
         analysisCancellation?.Cancel();
-        AnalysisCanceled?.Invoke();
         IsAnalyzing = false;
         AnalysisReady = false;
         ranges.Clear();
+        AnalysisCanceled?.Invoke();
     }
 
     public void StartAnalysis(string path, SilenceOptions settings)
@@ -61,8 +61,8 @@ internal sealed class SilenceTasks
         try
         {
             // Cache hits must not start a progress notification or run the detector.
-            SilenceAnalysis? cached = await Task.Run(
-                () => SilenceResultStore.TryLoadVerified(path, settings, cancellation.Token), cancellation.Token);
+            var (fingerprint, cached) = await Task.Run(
+                () => SilenceResultStore.InspectCache(path, settings, cancellation.Token), cancellation.Token);
             if (!IsCurrentAnalysis(cancellation)) return;
             SilenceAnalysis result;
             if (cached is not null) result = cached;
@@ -70,7 +70,7 @@ internal sealed class SilenceTasks
             {
                 AnalysisStarted?.Invoke(path);
                 result = await Task.Run(
-                    () => SilenceResultStore.LoadOrDetect(path, settings, cancellation.Token), cancellation.Token);
+                    () => SilenceResultStore.DetectAndSave(path, settings, fingerprint, cancellation.Token), cancellation.Token);
             }
             if (!IsCurrentAnalysis(cancellation)) return;
             ranges.Clear();
@@ -130,8 +130,8 @@ internal sealed class SilenceTasks
             bool available = await Task.Run(() =>
             {
                 SilenceAnalysis? cached = SilenceResultStore.TryLoadVerified(path, settings, cancellation.Token);
-                return cached is not null && SilenceTrimmer.PlanCuts(
-                    cached.Ranges, cached.Fingerprint.SampleRate, settings.AllowedSilenceSeconds).Count > 0;
+                return cached is not null && SilenceTrimmer.HasCuts(
+                    cached.Ranges, cached.Fingerprint.SampleRate, settings.AllowedSilenceSeconds);
             }, cancellation.Token);
             if (!closing && !cancellation.IsCancellationRequested && ReferenceEquals(selectionCancellation, cancellation))
             {
@@ -187,20 +187,25 @@ internal sealed class SilenceTasks
     public void CancelPending()
     {
         closing = true;
-        CancelAnalysis();
-        CancelSelectionCheck();
-        trimCancellation?.Cancel();
+        try { CancelAnalysis(); }
+        finally
+        {
+            try { CancelSelectionCheck(); }
+            finally { trimCancellation?.Cancel(); }
+        }
     }
 
     public async Task WaitForPendingAsync()
     {
-        await Task.WhenAll(runningAnalyses);
-        await Task.WhenAll(runningSelectionChecks);
-        if (trimTask is not null)
+        try { await Task.WhenAll(runningAnalyses.Concat(runningSelectionChecks)); }
+        finally
         {
-            try { await trimTask; }
-            catch (OperationCanceledException) { }
-            catch (Exception) { /* The initiating caller handles trim errors. */ }
+            if (trimTask is not null)
+            {
+                try { await trimTask; }
+                catch (OperationCanceledException) { }
+                catch (Exception) { /* The initiating caller handles trim errors. */ }
+            }
         }
     }
 }

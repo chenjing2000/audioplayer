@@ -61,7 +61,12 @@ try {
         & (Join-Path $tools 'Publish.ps1')
         Check ((Get-Content -LiteralPath $release -Raw) -eq 'new-release') 'Release was not updated in dist.'
         Check ((Get-Content -LiteralPath $settings -Raw) -eq 'user-settings') 'Settings changed.'
-        Check (Test-Path -LiteralPath (Join-Path $dist 'FFmpeg-Setup.txt')) 'FFmpeg installation instructions were not published.'
+        $publishedSetup = Join-Path $dist 'FFmpeg-Setup.txt'
+        Check (Test-Path -LiteralPath $publishedSetup -PathType Leaf) 'FFmpeg installation instructions were not published.'
+        Check ((Get-FileHash -LiteralPath $publishedSetup).Hash -eq (Get-FileHash -LiteralPath (Join-Path $caseRoot 'docs\FFmpeg-Setup.txt')).Hash) 'Published instructions differ from source.'
+        [IO.File]::WriteAllText($publishedSetup, 'old-instructions')
+        & (Join-Path $tools 'Publish.ps1')
+        Check ((Get-FileHash -LiteralPath $publishedSetup).Hash -eq (Get-FileHash -LiteralPath (Join-Path $caseRoot 'docs\FFmpeg-Setup.txt')).Hash) 'Existing instructions were not updated.'
     }
     Run-Case 'reference symbols and XML documentation are excluded from distribution' {
         $global:publishTestBuildMode = 'symbols'
@@ -84,7 +89,44 @@ try {
         Check $rejected 'Multi-file output was accepted.'
         Check ((Get-Content -LiteralPath $release -Raw) -eq 'old-release') 'Invalid package replaced release.'
     }
+    Run-Case 'missing setup instructions preserve the existing release' {
+        Remove-Item -LiteralPath (Join-Path $caseRoot 'docs\FFmpeg-Setup.txt')
+        $rejected = $false
+        try { & (Join-Path $tools 'Publish.ps1') } catch { $rejected = $true }
+        Check $rejected 'Missing instructions were accepted.'
+        Check ((Get-Content -LiteralPath $release -Raw) -eq 'old-release') 'Missing instructions replaced the EXE.'
+        Check ((Get-Content -LiteralPath $settings -Raw) -eq 'user-settings') 'Settings changed.'
+    }
+    Run-Case 'locked setup instructions preserve the existing release' {
+        $setup = Join-Path $dist 'FFmpeg-Setup.txt'
+        [IO.File]::WriteAllText($setup, 'old-instructions')
+        $lock = [IO.File]::Open($setup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $rejected = $false
+            try { & (Join-Path $tools 'Publish.ps1') } catch { $rejected = $true }
+            Check $rejected 'Locked instructions were accepted.'
+        }
+        finally { $lock.Dispose() }
+        Check ((Get-Content -LiteralPath $release -Raw) -eq 'old-release') 'Locked instructions replaced the EXE.'
+        Check ((Get-Content -LiteralPath $setup -Raw) -eq 'old-instructions') 'Locked instructions changed.'
+        Check ((Get-Content -LiteralPath $settings -Raw) -eq 'user-settings') 'Settings changed.'
+    }
+    Run-Case 'directory at setup path preserves existing release and user files' {
+        $setup = Join-Path $dist 'FFmpeg-Setup.txt'
+        New-Item -ItemType Directory -Path $setup | Out-Null
+        $userFile = Join-Path $setup 'user.txt'
+        [IO.File]::WriteAllText($userFile, 'keep-me')
+        $rejected = $false
+        try { & (Join-Path $tools 'Publish.ps1') } catch { $rejected = $true }
+        Check $rejected 'Directory-shaped instructions destination was accepted.'
+        Check ((Get-Content -LiteralPath $release -Raw) -eq 'old-release') 'Invalid instructions destination replaced the EXE.'
+        Check ((Get-Content -LiteralPath $userFile -Raw) -eq 'keep-me') 'User file changed.'
+        Check (@(Get-ChildItem -LiteralPath $setup -Force).Count -eq 1) 'Unexpected file was copied into user directory.'
+        Check ((Get-Content -LiteralPath $settings -Raw) -eq 'user-settings') 'Settings changed.'
+    }
     Run-Case 'locked release is preserved' {
+        $setup = Join-Path $dist 'FFmpeg-Setup.txt'
+        [IO.File]::WriteAllText($setup, 'old-instructions')
         $lock = [IO.File]::Open($release, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
         try {
             $rejected = $false
@@ -93,6 +135,7 @@ try {
         }
         finally { $lock.Dispose() }
         Check ((Get-Content -LiteralPath $release -Raw) -eq 'old-release') 'Locked release changed.'
+        Check ((Get-Content -LiteralPath $setup -Raw) -eq 'old-instructions') 'Preflight failure changed instructions.'
     }
 }
 finally {

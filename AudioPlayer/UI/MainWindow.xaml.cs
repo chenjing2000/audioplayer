@@ -72,7 +72,6 @@ public partial class MainWindow : Window
         Session.Reconcile += target => SynchronizeScript(reconcile: true, committedTarget: target);
         Session.PreviewChanged += target => ProgressSlider.Value = target;
         timer.Tick += (_, _) => RefreshProgress();
-        timer.Start();
         Controller.InitializeSettings();
         UpdatePlaybackModeButton();
         PlaybackModeButton.IsEnabled = Controller.SettingsFileReady;
@@ -123,10 +122,8 @@ public partial class MainWindow : Window
     private async void TrackList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (Session.IsBusy || Session.IsClosing || e.ChangedButton != MouseButton.Left) return;
-        DependencyObject? source = e.OriginalSource as DependencyObject;
-        while (source is not null && source is not DataGridRow)
-            source = VisualTreeHelper.GetParent(source);
-        if (source is DataGridRow row && row.Item is AudioTrack track)
+        if (e.OriginalSource is DependencyObject source &&
+            ItemsControl.ContainerFromElement(TrackList, source) is DataGridRow { Item: AudioTrack track })
             await Controller.PlayAsync(track);
     }
 
@@ -186,11 +183,18 @@ public partial class MainWindow : Window
 
     internal async Task RemoveSelectedTracksAsync()
     {
-        if (Session.IsBusy || Session.IsClosing || Session.ModalDialogOpen || Silence.IsTrimming) return;
+        if (!Controller.CanRemoveTracks) return;
         var removed = TrackList.SelectedItems.OfType<AudioTrack>().ToArray();
         if (removed.Length == 0) return;
-        int index = removed.Min(track => Playlist.Tracks.IndexOf(track));
         int count = Playlist.Tracks.Count;
+        int index = 0;
+        if (removed.Length == 1)
+            index = Playlist.Tracks.IndexOf(removed[0]);
+        else if (removed.Length < count)
+        {
+            var selected = removed.ToHashSet();
+            while (index < count && !selected.Contains(Playlist.Tracks[index])) index++;
+        }
         await Controller.RemoveTracksAsync(removed);
         if (Session.IsClosing || Playlist.Tracks.Count == count) return;
         TrackList.UnselectAll();
@@ -206,7 +210,7 @@ public partial class MainWindow : Window
 
     private async void TrimButton_Click(object sender, RoutedEventArgs e)
     {
-        if (Silence.IsTrimming || Silence.IsAnalyzing || Session.IsClosing || !Silence.CanTrimSelected) return;
+        if (!Controller.CanTrimSelected) return;
         if (TrackList.SelectedItems.Count != 1 || TrackList.SelectedItem is not AudioTrack track) return;
 
         var toast = ToastMessages.ShowTask(
@@ -323,6 +327,7 @@ public partial class MainWindow : Window
     private void RefreshUi()
     {
         UpdateControls();
+        UpdateProgressTimer();
         RefreshProgress();
     }
 
@@ -334,7 +339,7 @@ public partial class MainWindow : Window
         SettingsButton.IsEnabled = available;
         PlaybackModeButton.IsEnabled = available && Controller.SettingsFileReady;
         RefreshButton.IsEnabled = available && !Silence.IsTrimming && Playlist.RootFolder is not null;
-        TrimButton.IsEnabled = !Session.IsClosing && !Session.IsBusy && !Silence.IsAnalyzing && !Silence.IsTrimming && Silence.CanTrimSelected;
+        TrimButton.IsEnabled = Controller.CanTrimSelected;
         TrackList.IsEnabled = available;
         PlayButton.IsEnabled = available && (Session.IsLoaded || Playlist.Tracks.Count > 0);
         StopButton.IsEnabled = available && Session.IsLoaded;
@@ -359,21 +364,32 @@ public partial class MainWindow : Window
         }
     }
 
+    private void UpdateProgressTimer()
+    {
+        bool playing = !Session.IsClosing && Session.IsPlaying && Session.PreviewPosition is null;
+        bool scriptVisible = ScriptHost.IsVisible && WindowState != WindowState.Minimized;
+        var interval = TimeSpan.FromMilliseconds(scriptVisible && playing ? ReaderPlaybackUpdateMs : NormalProgressUpdateMs);
+        if (timer.Interval != interval) timer.Interval = interval;
+        if (playing) timer.Start();
+        else timer.Stop();
+    }
+
     private void RefreshProgress()
     {
         if (Session.IsClosing || Session.PreviewPosition is not null) return;
         bool scriptVisible = ScriptHost.IsVisible && WindowState != WindowState.Minimized;
-        var interval = TimeSpan.FromMilliseconds(scriptVisible && Session.IsPlaying ? ReaderPlaybackUpdateMs : NormalProgressUpdateMs);
-        if (timer.Interval != interval) timer.Interval = interval;
         if (!Session.IsLoaded || Session.LoadedTrack is null) ScriptHost.SetAudio(null);
         // The reader receives no intermediate engine states during an async
         // command or main-slider gesture. Reconcile once the command finishes.
         if (Session.IsBusy || Session.IsDragging) return;
         if (scriptVisible) SynchronizeScript();
         double duration = Session.Duration.TotalSeconds;
+        double previous = ProgressSlider.Value;
         ProgressSlider.Maximum = Math.Max(duration, 0.001);
         ProgressSlider.Value = Math.Min(Session.Position.TotalSeconds, duration);
-        UpdateTimeText();
+        // A changed value already updates the text synchronously. A stationary
+        // value still needs to reflect a new total duration.
+        if (ProgressSlider.Value == previous) UpdateTimeText();
     }
 
     private void SynchronizeScript(bool reconcile = false, double? committedTarget = null)
@@ -437,6 +453,7 @@ public partial class MainWindow : Window
         string label = ScriptHost.IsVisible ? "隐藏原文" : "显示原文";
         ScriptButton.ToolTip = label;
         AutomationProperties.SetName(ScriptButton, label);
+        UpdateProgressTimer();
     }
 
     private void PreviewScriptSeek(double seconds)
@@ -448,13 +465,31 @@ public partial class MainWindow : Window
         e.Cancel = true;
         if (Session.IsClosing) return;
         Session.BeginClosing();
-        ScriptHost.Dispose();
         timer.Stop();
-        ToastMessages.Clear();
-        UpdateControls();
+        try
+        {
+            try { ScriptHost.Dispose(); }
+            finally
+            {
+                ToastMessages.Clear();
+                UpdateControls();
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("Reader/UI shutdown failed: {0}", ex);
+        }
+
         try { await Controller.ShutdownAsync(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError("Application shutdown failed: {0}", ex);
+        }
         finally
         {
+            // Even a synchronous failure must leave the original Closing event
+            // before WPF permits another Close call.
+            await Dispatcher.Yield(DispatcherPriority.Background);
             allowClose = true;
             Close();
         }

@@ -72,23 +72,7 @@ public static class SilenceTrimmer
             if (!SilenceResultStore.IsUnchanged(source, analysis.Fingerprint, cancellationToken))
                 throw new IOException("音频在裁剪期间发生变化，输出已取消。");
 
-            // Never overwrite. A competing creator of a candidate name simply makes us try the next.
-            string destination;
-            for (int index = 0; ; index++)
-            {
-                string suffix = index == 0 ? "" : " (" + index + ")";
-                destination = Path.Combine(directory, stem + ".new" + suffix + extension);
-                try
-                {
-                    File.Move(temporary, destination);
-                    break;
-                }
-                catch (IOException) when (File.Exists(destination))
-                {
-                    if (index == int.MaxValue - 1)
-                        throw new IOException("无法找到可用的裁剪输出文件名。");
-                }
-            }
+            string destination = CommitOutput(temporary, directory, stem, extension, cancellationToken);
 
             // The output has a new audio timeline and must be analyzed independently.
             bool outputSaved;
@@ -109,6 +93,30 @@ public static class SilenceTrimmer
         }
     }
 
+    // Final commit boundary: check cancellation on every attempt; once moved,
+    // the audio is committed and subsequent cancellation must not remove it.
+    internal static string CommitOutput(string temporary, string directory, string stem, string extension,
+        CancellationToken cancellationToken)
+    {
+        for (int index = 0; ; index++)
+        {
+            string suffix = index == 0 ? "" : " (" + index + ")";
+            string destination = Path.Combine(directory, stem + ".new" + suffix + extension);
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                File.Move(temporary, destination);
+                return destination;
+            }
+            catch (IOException) when (File.Exists(destination))
+            {
+                // A competing creator must never be overwritten.
+                if (index == int.MaxValue - 1)
+                    throw new IOException("无法找到可用的裁剪输出文件名。");
+            }
+        }
+    }
+
     private static TimeSpan ValidateOutput(string temporary, double expectedSeconds, string type, int plannedCutCount)
     {
         if (!File.Exists(temporary) || new FileInfo(temporary).Length == 0)
@@ -126,12 +134,24 @@ public static class SilenceTrimmer
     // Accessible to tests: convert input silence ranges into deletions in integer PCM frame units.
     internal static List<SilenceCut> PlanCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds)
     {
+        var cuts = new List<SilenceCut>();
+        ScanCuts(ranges, sampleRate, allowedSeconds, cuts);
+        return cuts;
+    }
+
+    internal static bool HasCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds)
+        => ScanCuts(ranges, sampleRate, allowedSeconds, null);
+
+    // Use the same frame rounding and validate every range in either mode.
+    private static bool ScanCuts(IReadOnlyList<SilenceRange> ranges, int sampleRate, decimal allowedSeconds,
+        List<SilenceCut>? cuts)
+    {
         if (sampleRate <= 0) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         if (allowedSeconds <= 0) throw new ArgumentOutOfRangeException(nameof(allowedSeconds));
-        if (allowedSeconds >= (decimal)long.MaxValue / sampleRate) return new List<SilenceCut>();
+        if (allowedSeconds >= (decimal)long.MaxValue / sampleRate) return false;
         long allowedFrames = decimal.ToInt64(decimal.Round(allowedSeconds * sampleRate, 0,
             MidpointRounding.AwayFromZero));
-        var cuts = new List<SilenceCut>();
+        bool hasCuts = false;
         long previousEnd = 0;
         foreach (var range in ranges)
         {
@@ -143,11 +163,15 @@ public static class SilenceTrimmer
                 throw new InvalidDataException("静音区间顺序或边界无效。");
             previousEnd = end;
             if (end - start <= allowedFrames) continue;
-            long left = allowedFrames / 2;
-            long right = allowedFrames - left;
-            cuts.Add(new SilenceCut(start, start + left, end - right, end));
+            hasCuts = true;
+            if (cuts is not null)
+            {
+                long left = allowedFrames / 2;
+                long right = allowedFrames - left;
+                cuts.Add(new SilenceCut(start, start + left, end - right, end));
+            }
         }
-        return cuts;
+        return hasCuts;
     }
 }
 

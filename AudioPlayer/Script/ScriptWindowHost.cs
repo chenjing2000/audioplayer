@@ -126,10 +126,13 @@ internal sealed class ScriptWindowHost : IDisposable
         owner.LocationChanged -= OwnerLocationChanged;
         owner.SizeChanged -= OwnerSizeChanged;
         owner.StateChanged -= OwnerStateChanged;
-        source?.RemoveHook(OwnerMessage);
-        source = null;
-        // Owner shutdown must not resume a pending navigation preview.
-        CloseWindow();
+        try { source?.RemoveHook(OwnerMessage); }
+        finally
+        {
+            source = null;
+            // Owner shutdown must not resume a pending navigation preview.
+            CloseWindow();
+        }
     }
 
     private void PositionWindow()

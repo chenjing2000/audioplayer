@@ -176,6 +176,7 @@ function measure(){
   for(const p of body.querySelectorAll('p')){
     const paint=p.querySelector(':scope > .paint');
     paint.replaceChildren();const base=paint.getBoundingClientRect();
+    const fragments=document.createDocumentFragment();
     let previous=null;
     const range=document.createRange(),walker=document.createTreeWalker(p,NodeFilter.SHOW_TEXT);
     function extendPrevious(next,firstRect){
@@ -223,13 +224,14 @@ function measure(){
         consumed+=r.width;
         const element=document.createElementNS(ns,'rect');
         element.setAttribute('x',r.left-base.left);element.setAttribute('y',r.top-base.top-1);
-        element.setAttribute('width','0');element.setAttribute('height',r.height+2);paint.append(element);
+        element.setAttribute('width','0');element.setAttribute('height',r.height+2);fragments.append(element);
         return {element,width:r.width,trailingGap:0,painted:0};
       });
       geometry.push({start,end,segments,total,last:NaN});
       previous={span,rect:rects.at(-1),segment:segments.at(-1)};
     }
     extendPrevious(paint);
+    paint.append(fragments);
   }
   lines.sort((a,b)=>a.y-b.y);
   followAnchors=buildFollowAnchors(lines);

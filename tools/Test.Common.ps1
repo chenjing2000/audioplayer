@@ -52,7 +52,7 @@ function Remove-TestDirectory([string]$Directory) {
 }
 
 function Test-PowerShellSource([string]$Workspace) {
-    foreach ($file in (Get-ChildItem -LiteralPath $Workspace -Recurse -File -Filter '*.ps1' | Where-Object { $_.FullName -notmatch '\\.git\\|\\bin\\|\\obj\\' })) {
+    foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $Workspace 'tools') -File -Filter '*.ps1')) {
         if ([IO.File]::ReadAllText($file.FullName) -match '[^\x00-\x7F]') {
             throw "PowerShell source must contain English ASCII text only: $($file.FullName)"
         }

@@ -73,8 +73,8 @@ internal static class FfmpegM4aTrimmer
                 "-y", output], token);
             if (code != 0) throw new InvalidDataException("FFmpeg 拼接失败，未保存裁剪音频。");
 
-            // Confirm the whole result can be decoded; a successful remux is not sufficient.
-            if (Run(executable, ["-hide_banner", "-loglevel", "error", "-nostdin", "-i",
+            // Fail on individual decode errors, not just a nonzero aggregate error rate.
+            if (Run(executable, ["-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-i",
                     output, "-map", "0:a:0", "-f", "null", "-"], token) != 0)
                 throw new InvalidDataException("FFmpeg 输出无法完整解码。");
         }

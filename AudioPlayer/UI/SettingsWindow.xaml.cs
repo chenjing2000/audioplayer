@@ -87,10 +87,7 @@ public partial class SettingsWindow : Window
             return ShowValueError("静音阈值必须是整数。", SilenceThresholdTextBox);
         if (!int.TryParse(NavigationToleranceTextBox.Text.Trim(), out int navigationToleranceMilliseconds))
             return ShowValueError("前后跳转容差必须是整数。", NavigationToleranceTextBox);
-        string allowedText = AllowedSilenceTextBox.Text.Trim();
-        if (!IsDecimalText(allowedText, int.MaxValue, 1, requireWhole: true)
-            || !decimal.TryParse(allowedText, NumberStyles.AllowDecimalPoint,
-                CultureInfo.InvariantCulture, out decimal allowedSeconds))
+        if (!TryReadAllowedSilence(out decimal allowedSeconds))
             return ShowValueError("允许静音时长不能为空，且最多只能有一位小数。", AllowedSilenceTextBox);
 
         if (!TryReadDigits(BackwardStepTextBox, 0, 99, out int backward))
@@ -177,6 +174,14 @@ public partial class SettingsWindow : Window
     private static bool TryReadDigits(TextBox box, int min, int max, out int value)
         => int.TryParse(box.Text, NumberStyles.None, CultureInfo.InvariantCulture, out value)
             && IsDigitsText(box.Text, box.MaxLength) && value >= min && value <= max;
+
+    private bool TryReadAllowedSilence(out decimal value)
+    {
+        string input = AllowedSilenceTextBox.Text.Trim();
+        value = 0;
+        return IsDecimalText(input, int.MaxValue, 1, requireWhole: true)
+            && decimal.TryParse(input, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value);
+    }
 
     private bool TryReadLineHeight(out double value)
         => double.TryParse(LineHeightBox.Text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value)
@@ -308,10 +313,7 @@ public partial class SettingsWindow : Window
             return int.TryParse(box.Text, out int thresholdValue) && thresholdValue is >= SilenceOptions.MinSilenceThresholdDb and <= SilenceOptions.MaxSilenceThresholdDb;
         if (ReferenceEquals(box, NavigationToleranceTextBox))
             return int.TryParse(box.Text, out int toleranceValue) && toleranceValue is >= SilenceOptions.MinNavigationToleranceMilliseconds and <= SilenceOptions.MaxNavigationToleranceMilliseconds;
-        string input = box.Text.Trim();
-        return ReferenceEquals(box, AllowedSilenceTextBox) && IsDecimalText(input, int.MaxValue, 1, requireWhole: true)
-            && decimal.TryParse(input, NumberStyles.AllowDecimalPoint,
-                CultureInfo.InvariantCulture, out decimal seconds)
+        return ReferenceEquals(box, AllowedSilenceTextBox) && TryReadAllowedSilence(out decimal seconds)
             && int.TryParse(MinimumSilenceTextBox.Text, out int minimum)
             && seconds >= minimum / 1000m;
     }

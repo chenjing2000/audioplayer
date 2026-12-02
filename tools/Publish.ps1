@@ -30,14 +30,26 @@ try {
         $handle.Dispose()
     }
 
-    # Same-volume replacement leaves the previous EXE intact when replacement fails.
+    # Prepare and commit the optional-tool instructions before replacing the EXE.
+    # If this fails, the existing executable remains untouched. Use exact file
+    # paths rather than Copy-Item to a directory-shaped destination.
+    $stagedSetup = Join-Path $stagingDirectory 'FFmpeg-Setup.txt'
+    [IO.File]::Copy($setupSource, $stagedSetup)
+    if ([IO.File]::Exists($setupDestination)) {
+        [IO.File]::Replace($stagedSetup, $setupDestination, [System.Management.Automation.Language.NullString]::Value)
+    }
+    else {
+        [IO.File]::Move($stagedSetup, $setupDestination)
+    }
+
+    # The EXE replacement is the application commit boundary. If it fails,
+    # the setup TXT may already be updated, but the existing EXE is preserved.
     if (Test-Path -LiteralPath $destination) {
         [IO.File]::Replace($output[0].FullName, $destination, [System.Management.Automation.Language.NullString]::Value)
     }
     else {
         [IO.File]::Move($output[0].FullName, $destination)
     }
-    Copy-Item -LiteralPath $setupSource -Destination $setupDestination -Force
     Write-Host "Published: $destination"
 }
 finally {

@@ -21,15 +21,12 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Core tests
+      - name: Core and WPF UI regression tests
         shell: powershell
-        run: .\tools\Test.ps1 -Suite Core
+        run: .\tools\Test.ps1 -Suite UI
       - name: Workflow smoke tests
         shell: powershell
         run: .\tools\Test-Workflow.ps1
-      - name: WPF UI regression tests
-        shell: powershell
-        run: .\tools\Test.ps1 -Suite UI
       - name: Publish portable EXE
         shell: powershell
         run: .\tools\Publish.ps1

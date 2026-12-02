@@ -62,7 +62,13 @@ public static class AudioLibrary
         }
         cancellation.ThrowIfCancellationRequested();
         var sorted = files.ToArray();
-        Array.Sort(sorted, (left, right) => ComparePaths(root, left, right));
+        var relativePaths = new string[sorted.Length];
+        for (int i = 0; i < sorted.Length; i++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            relativePaths[i] = Path.GetRelativePath(root, sorted[i]);
+        }
+        Array.Sort(relativePaths, sorted, Comparer<string>.Create(CompareNames));
         var tracks = new List<AudioTrack>(sorted.Length);
         foreach (string path in sorted)
         {

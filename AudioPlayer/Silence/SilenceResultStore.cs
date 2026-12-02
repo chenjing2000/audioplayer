@@ -88,9 +88,18 @@ internal static class SilenceResultStore
         // An absent cache cannot enable trimming. Do not open or lock the audio
         // just to discover that there is no result to verify.
         if (!File.Exists(GetPath(audioPath))) return null;
+        return InspectCache(audioPath, settings, cancellation).Cached;
+    }
+
+    // The initial fingerprint is also needed on a miss. Reuse it for detection
+    // instead of reopening the same cache and audio before starting PCM work.
+    internal static (AudioFingerprint Fingerprint, SilenceAnalysis? Cached) InspectCache(
+        string audioPath, SilenceOptions settings, CancellationToken cancellation)
+    {
+        settings.Validate();
         AudioFingerprint fingerprint = Capture(audioPath, cancellation);
         IReadOnlyList<SilenceRange>? ranges = TryLoad(audioPath, settings, fingerprint, cancellation);
-        return ranges is null ? null : new SilenceAnalysis(ranges, true, true, fingerprint);
+        return (fingerprint, ranges is null ? null : new SilenceAnalysis(ranges, true, true, fingerprint));
     }
 
     private static IReadOnlyList<SilenceRange>? TryLoad(string audioPath, SilenceOptions settings,
@@ -105,7 +114,10 @@ internal static class SilenceResultStore
         {
             stored = JsonSerializer.Deserialize<StoredResult>(File.ReadAllText(path), JsonOptions);
         }
-        catch (JsonException) { return null; }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null; // Only cache read failures are recoverable; source validation is outside this catch.
+        }
         if (stored is null
             || stored.SchemaVersion != SchemaVersion || stored.AlgorithmVersion != AlgorithmVersion
             || stored.FileName != fingerprint.FileName || stored.SizeBytes != fingerprint.SizeBytes
@@ -142,11 +154,13 @@ internal static class SilenceResultStore
     public static SilenceAnalysis LoadOrDetect(string audioPath, SilenceOptions settings,
         CancellationToken cancellation = default)
     {
-        settings.Validate();
-        AudioFingerprint before = Capture(audioPath, cancellation);
-        IReadOnlyList<SilenceRange>? cached = TryLoad(audioPath, settings, before, cancellation);
-        if (cached is not null) return new SilenceAnalysis(cached, true, true, before);
+        var (before, cached) = InspectCache(audioPath, settings, cancellation);
+        return cached ?? DetectAndSave(audioPath, settings, before, cancellation);
+    }
 
+    internal static SilenceAnalysis DetectAndSave(string audioPath, SilenceOptions settings,
+        AudioFingerprint before, CancellationToken cancellation)
+    {
         List<SilenceRange> detected = SilenceDetector.Detect(audioPath, settings, cancellation);
         if (!IsUnchanged(audioPath, before, cancellation))
             throw new IOException("音频在检测期间发生变化，结果未保存。");
@@ -155,7 +169,7 @@ internal static class SilenceResultStore
         return new SilenceAnalysis(detected, false, saved, before);
     }
 
-    private static bool TrySave(string audioPath, AudioFingerprint fingerprint, SilenceOptions settings,
+    internal static bool TrySave(string audioPath, AudioFingerprint fingerprint, SilenceOptions settings,
         IReadOnlyList<SilenceRange> ranges, CancellationToken cancellation)
     {
         string path = GetPath(audioPath);
@@ -164,39 +178,61 @@ internal static class SilenceResultStore
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            Directory.CreateDirectory(directory!);
-            var result = new StoredResult
+            bool prepared = false;
+            try
             {
-                SchemaVersion = SchemaVersion,
-                AlgorithmVersion = AlgorithmVersion,
-                FileName = fingerprint.FileName,
-                SizeBytes = fingerprint.SizeBytes,
-                LastWriteTimeUtc = fingerprint.LastWriteTimeUtc,
-                DurationTicks = fingerprint.DurationTicks,
-                SampleRate = fingerprint.SampleRate,
-                Channels = fingerprint.Channels,
-                FrameMilliseconds = settings.FrameMilliseconds,
-                MinimumSilenceMilliseconds = settings.MinimumSilenceMilliseconds,
-                SilenceThresholdDb = settings.SilenceThresholdDb,
-                Ranges = ranges.Select(r => new StoredRange(r.Start.Ticks,
-                    NormalizeEndTicks(r.End.Ticks, fingerprint))).ToList()
-            };
-            File.WriteAllText(temporary, JsonSerializer.Serialize(result, JsonOptions));
-            cancellation.ThrowIfCancellationRequested();
-            if (!IsUnchanged(audioPath, fingerprint, cancellation))
-                throw new InvalidOperationException("音频在保存停顿信息前发生变化，检测结果已丢弃。");
-            if (File.Exists(path)) File.Replace(temporary, path, null);
-            else File.Move(temporary, path);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false; // The session may navigate, but trimming needs a persisted result.
+                Directory.CreateDirectory(directory!);
+                var result = new StoredResult
+                {
+                    SchemaVersion = SchemaVersion,
+                    AlgorithmVersion = AlgorithmVersion,
+                    FileName = fingerprint.FileName,
+                    SizeBytes = fingerprint.SizeBytes,
+                    LastWriteTimeUtc = fingerprint.LastWriteTimeUtc,
+                    DurationTicks = fingerprint.DurationTicks,
+                    SampleRate = fingerprint.SampleRate,
+                    Channels = fingerprint.Channels,
+                    FrameMilliseconds = settings.FrameMilliseconds,
+                    MinimumSilenceMilliseconds = settings.MinimumSilenceMilliseconds,
+                    SilenceThresholdDb = settings.SilenceThresholdDb,
+                    Ranges = ranges.Select(r => new StoredRange(r.Start.Ticks,
+                        NormalizeEndTicks(r.End.Ticks, fingerprint))).ToList()
+                };
+                File.WriteAllText(temporary, JsonSerializer.Serialize(result, JsonOptions));
+                prepared = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The cache could not be staged. Verify the source even on this path.
+            }
+
+            VerifySource();
+            if (!prepared) return false;
+            try
+            {
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A failed cache commit does not invalidate a still-verified audio result.
+                VerifySource();
+                return false;
+            }
         }
         finally
         {
             try { if (File.Exists(temporary)) File.Delete(temporary); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        void VerifySource()
+        {
+            cancellation.ThrowIfCancellationRequested();
+            // Source exceptions must never be mistaken for a cache-only write failure.
+            if (!IsUnchanged(audioPath, fingerprint, cancellation))
+                throw new IOException("音频在保存停顿信息前发生变化，检测结果已丢弃。");
         }
     }
 }
