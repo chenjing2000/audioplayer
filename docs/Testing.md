@@ -40,7 +40,7 @@ Feature CI executes UI once, workflow smoke, Publish and Test-PublishedApp. Tag-
 
 PR #24 local waveOut, reader navigation, all seven Enter diagnostics and prior 34/34 manual checks passed at identical application code; optional real MP3 skipped. Main CI [46606060750](https://github.com/chenjing2000/audioplayer/actions/runs/46606060750); final documentation CI [46617682274](https://github.com/chenjing2000/audioplayer/actions/runs/46617682274). Do not attribute these local results to PR #25.
 
-PR #25 T05 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793507302) / [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793512090): both first attempts, zero failures; all three named UI scenarios, 458 checks plus 6 workflow smoke (including new tools/ASCII/parser checks). Optional valid-MP3 and waveOut skipped. T01–T04 and earlier exact runs in historical record below. R4.6 documents only; CI pending.
+PR #25 T05 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793507302) / [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793512090): both first attempts, zero failures; all three named UI scenarios, 458 checks plus 6 workflow smoke (including new tools/ASCII/parser checks). Optional valid-MP3 and waveOut skipped. T01–T04 and earlier exact runs in historical record below. Both T06 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794609683) and [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794618276) at `28bb499` passed first attempts: 458 distinct checks (77 Core, 369 UI, 8 safeguards, 4 EXE) plus 6 workflow smoke; zero failures. R4 ordinary CI accepted. R5 F01/F02 test-only remediation pending CI.
 
 ## Performance checks (opt-in, Windows)
 
@@ -72,6 +72,12 @@ P08 pooled medians, ms, six samples per size/revision:
 | 50000 | 3277.929 / 1350.449 | 2510.80 / 673.85 | 73.16% |
 
 Geometry ranges nonoverlapping at all sizes; load ranges nonoverlapping at 10000/50000. Other timings small and overlapping. Counts restore after switching back; larger candidate heap snapshots (50000-word median ~50.07 MB vs ~31.99 MB) do not establish persistent memory use/leak freedom. JS durations exclude compositor and IPC; host load includes polling. Synthetic, not actual playing/resize presentation. Complete protocols, revisions, sample ranges and CPU data in historical record.
+
+## R5 review remediation
+
+User approved F01/F02/F03. F01: await Closed for still-registered MainWindow fixtures, including hidden or already-closing windows, with a five-second test-only timeout; record cleanup exceptions as failures, attempt remaining owners, signal completion after WPF dispatcher exits. The normal reader and benchmark closures reuse the same helper. F02: fresh WAV path, close synchronously on AnalysisStarted (after cache inspection, before PCM detector is queued) with IsAnalyzing/path check, await Closed and retain exclusive file access/player release checks. This proves cancellation at the analysis-start boundary, not guaranteed interruption of a PCM read in progress. Existing held/faulted selection, analysis and trim shutdown fixtures remain to test waiting. No production modifications. CI and deliberate-failure/device checks pending.
+
+F03: before authorized squash merge/cleanup, retain `archive/comprehensive-review-2026-12-02` at accepted feature head and verify it contains the pre-compaction revision; never delete that archive as a merged working branch. No tag/release. Archive not yet created.
 
 ## R6 acceptance still required
 

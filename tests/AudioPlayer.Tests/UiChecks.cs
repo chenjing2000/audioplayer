@@ -33,6 +33,7 @@ internal static class UiChecks
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
+            int result = 1;
             var app = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             var appXml = System.Xml.Linq.XDocument.Load(Path.GetFullPath("AudioPlayer/App.xaml"));
             var dictionary = appXml.Root!.Elements().Single().Elements().Single();
@@ -58,6 +59,20 @@ internal static class UiChecks
                         Console.WriteLine("FAIL UI [" + name + "]: " + ex);
                         failed++;
                     }
+                }
+
+                async Task CloseMainWindowAsync(MainWindow target)
+                {
+                    if (!app.Windows.OfType<MainWindow>().Contains(target)) return;
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    EventHandler onClosed = (_, _) => closed.TrySetResult();
+                    target.Closed += onClosed;
+                    try
+                    {
+                        if (!target.Controller.Session.IsClosing) target.Close();
+                        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    finally { target.Closed -= onClosed; }
                 }
 
                 async Task CheckPlaybackGateAsync()
@@ -768,13 +783,7 @@ internal static class UiChecks
                     }
                     finally
                     {
-                        if (readerOwner.IsVisible)
-                        {
-                            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                            readerOwner.Closed += (_, _) => closed.TrySetResult();
-                            readerOwner.Close();
-                            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                        }
+                        await CloseMainWindowAsync(readerOwner);
                     }
                 }
 
@@ -806,10 +815,7 @@ internal static class UiChecks
                     {
                         if (benchmarkReader) await MeasureReaderAsync(window, audioFolder);
                         else await MeasureProgressTimerAsync(window, audioFolder);
-                        var benchmarkClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                        window.Closed += (_, _) => benchmarkClosed.TrySetResult();
-                        window.Close();
-                        await benchmarkClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        await CloseMainWindowAsync(window);
                         return;
                     }
                     var progressTimer = Field<DispatcherTimer>(window, "timer")!;
@@ -2397,12 +2403,32 @@ internal static class UiChecks
                     window.Show();
                     if (window.Controller.Session.ActiveOperation is Task restoredStartup) await restoredStartup;
                     await window.Controller.LoadFolderAsync(closeFolder);
-                    await window.Controller.PlayAsync(window.Controller.Playlist.Tracks.Single());
-                    Assert(window.Controller.Silence.IsAnalyzing, "Analysis in progress before close");
+                    var analysisClosingWindow = window;
+                    var closeSilence = analysisClosingWindow.Controller.Silence;
                     var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    window.Closed += (_, _) => closed.TrySetResult();
-                    window.Close();
-                    await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    bool closeRequestedDuringAnalysis = false;
+                    EventHandler onClosed = (_, _) => closed.TrySetResult();
+                    void CloseAtAnalysisStart(string path)
+                    {
+                        closeRequestedDuringAnalysis = closeSilence.IsAnalyzing &&
+                            string.Equals(path, closePath, StringComparison.OrdinalIgnoreCase);
+                        // The event runs on the owner dispatcher before PCM detection is queued.
+                        // Cancel at this boundary rather than racing an arbitrarily fast decoder.
+                        if (closeRequestedDuringAnalysis) analysisClosingWindow.Close();
+                    }
+                    analysisClosingWindow.Closed += onClosed;
+                    closeSilence.AnalysisStarted += CloseAtAnalysisStart;
+                    try
+                    {
+                        await analysisClosingWindow.Controller.PlayAsync(analysisClosingWindow.Controller.Playlist.Tracks.Single());
+                        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert(closeRequestedDuringAnalysis, "Close requested at real analysis start");
+                    }
+                    finally
+                    {
+                        closeSilence.AnalysisStarted -= CloseAtAnalysisStart;
+                        analysisClosingWindow.Closed -= onClosed;
+                    }
                     Assert(!Field<PlayerEngine>(window.Controller.Session, "player")!.IsLoaded, "Close during analysis releases player");
                     using (var file = new FileStream(closePath, FileMode.Open, FileAccess.Read, FileShare.None))
                         Assert(file.Length > 0, "Close during analysis releases analysis reader");
@@ -2410,13 +2436,25 @@ internal static class UiChecks
                 catch (Exception ex) { Console.WriteLine("FAIL UI [main window/playback or setup]: " + ex); failed++; }
                 finally
                 {
-                    if (window is not null && window.IsVisible) { window.Close(); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle); }
+                    // Also clean up independent or auxiliary MainWindow fixtures left
+                    // open by a failed assertion. A dispatcher yield is not a close confirmation.
+                    foreach (var remaining in app.Windows.OfType<MainWindow>().ToArray())
+                    {
+                        try { await CloseMainWindowAsync(remaining); }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine("FAIL UI [window cleanup]: " + ex);
+                            failed++;
+                        }
+                    }
                     Console.WriteLine($"UI tests: {passed} passed, {failed} failed");
-                    done.TrySetResult(failed);
+                    result = failed;
                     app.Shutdown();
                 }
             };
             app.Run();
+            // Return only after the WPF dispatcher has exited, before caller cleanup.
+            done.TrySetResult(result);
         });
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
