@@ -37,6 +37,7 @@ Feature CI executes UI once, workflow smoke, Publish and Test-PublishedApp. Tag-
 | Main PR #24 `8c088d7` hosted | 67 | 361 | 5 | 4 | 437 |
 | Same main Windows local | 67 | 426 | 5 | 4 | 502 |
 | PR #25 `0331acb` hosted | 77 | 369 | 8 | 4 | 458 |
+| R6.6 local Windows UI rerun (uncommitted) | 77 | 512 | 8 | n/a | 597 |
 
 PR #24 local waveOut, reader navigation, all seven Enter diagnostics and prior 34/34 manual checks passed at identical application code; optional real MP3 skipped. Main CI [46606060750](https://github.com/chenjing2000/audioplayer/actions/runs/46606060750); final documentation CI [46617682274](https://github.com/chenjing2000/audioplayer/actions/runs/46617682274). Do not attribute these local results to PR #25.
 
@@ -75,16 +76,37 @@ Geometry ranges nonoverlapping at all sizes; load ranges nonoverlapping at 10000
 
 ## R5 review remediation
 
-User approved F01/F02/F03. F01: await Closed for still-registered MainWindow fixtures, including hidden or already-closing windows, with a five-second test-only timeout; record cleanup exceptions as failures, attempt remaining owners, signal completion after WPF dispatcher exits. The normal reader and benchmark closures reuse the same helper. F02: fresh WAV path, close synchronously on AnalysisStarted (after cache inspection, before PCM detector is queued) with IsAnalyzing/path check, await Closed and retain exclusive file access/player release checks. This proves cancellation at the analysis-start boundary, not guaranteed interruption of a PCM read in progress. Existing held/faulted selection, analysis and trim shutdown fixtures remain to test waiting. No production modifications. CI and deliberate-failure/device checks pending.
+User approved F01/F02/F03. F01: await Closed for still-registered MainWindow fixtures, including hidden or already-closing windows, with a five-second test-only timeout; record cleanup exceptions as failures, attempt remaining owners, signal completion after WPF dispatcher exits. The normal reader and benchmark closures reuse the same helper. F02: fresh WAV path, close synchronously on AnalysisStarted (after cache inspection, before PCM detector is queued) with IsAnalyzing/path check, await Closed and retain exclusive file access/player release checks. This proves cancellation at the analysis-start boundary, not guaranteed interruption of a PCM read in progress. Existing held/faulted selection, analysis and trim shutdown fixtures remain to test waiting. No production modifications. F01/F02 passed the local R6.5B Full suite; R6.5A separately verified gate-scenario failure isolation and normal cleanup. Hosted CI for the final uncommitted tree remains pending; actual device-stop callback loss remains unverified.
 
 F03: before authorized squash merge/cleanup, retain `archive/comprehensive-review-2026-12-02` at accepted feature head and verify it contains the pre-compaction revision; never delete that archive as a merged working branch. No tag/release. Archive not yet created.
 
-## R6 acceptance still required
+## R6 final acceptance (2026-12-02)
 
-At synchronized clean branch after R5 review, save complete logs. Perform Full, Publish, Test-PublishedApp and workflow smoke. Verify real device tests (generated WAV controls and reader timer, playback modes, removal, natural end, seek/preview, settings and close/analysis/trim). Exercise native double-click, selection/keyboard/drag, reader visibility/resize/scroll and punctuation, restart/settings/playlist persistence, safe source/output/cache and EXE replacement. Deliberately fail an independent UI scenario, verify other safe scenarios execute, nonzero exit and cleanup; do not commit intentional failure. Launch published EXE, verify reader and sound. For supplied optional formats verify positive trim, playback/listening and unchanged source; record missing media or codec/device limitations explicitly.
+The following is local Windows evidence for `refactor/comprehensive-review` at HEAD `fbabfb9e90550af9bca1d89f5545e060291d2230`, with the accepted uncommitted R6.3.3 `UiChecks.cs` source (SHA-256 `05CECBDEF51615E1A54A33C6C712E8E2C6CF1C2981F9661334A8EE55B4C24F7D`). It is not hosted CI for the final uncommitted tree.
 
-Repeat large/small reader switching and observe process memory/handles and actual playback/resize responsiveness. Record mixed-DPI/multi-monitor, actual device-stop callback failure (C04) and WebView2 init/parse cancellation limits if not testable; no unsafe forced disposal. Earlier accepted M4A listening and historical manual checks are not fresh verification of current code. Do not merge until user approves after review/acceptance; no version/tag/release authorization.
+| Stage | Command / evidence | Result |
+|---|---|---|
+| R6.4 workflow smoke | `tools/Test-Workflow.ps1` | 6/6 passed |
+| R6.4 publish | `tools/Publish.ps1` | Succeeded; produced `dist/AudioPlayer.exe` |
+| R6.4 published EXE checks | `tools/Test-PublishedApp.ps1` | 4/4 passed |
+| R6.5A failure isolation | Temporary detached worktree; one intentional assertion failure in the playback command-gate scenario | Expected exit code 1; cleanup marker observed; WebView2 and main-window scenarios continued; 510 UI checks passed and one injected failure; original checkout unchanged; worktree removed |
+| R6.5B real MP3 Full suite | `tools/Test.ps1 -Suite Full -AudioDirectory '<real MP3 folder>'` | 81 Core, 512 UI, 8 publishing safeguards; zero failures |
+| R6.5C published-app manual checks | User-reported manual acceptance of the published `dist/AudioPlayer.exe` | 16/16 passed: playback/interaction 6/6, Script window 6/6, resources/persistence 4/4 |
 
+R6.5B specifically passed real MP3 album/duration metadata and filename fallback, missing-metadata fallback, concurrent Stop/Seek serialization, and playback lifecycle/seek/file release. The supplied MP3 directory enabled the optional real-MP3 checks that had been skipped in earlier runs.
+
+R6.5C included more than ten large/small subtitle switches without noticeable sustained lag, observation of AudioPlayer/WebView2 memory and handle trends, settings persistence after restart, and source-file release after closing. This is observational evidence, not a quantitative memory-leak test.
+
+The distinct automated assertion total is 605 (81 Core + 512 UI + 8 publishing safeguards + 4 published-EXE checks). The 6 workflow smoke checks are separate. R6.5A is a deliberate negative test and is not included in the pass total.
+
+Still unverified: positive real WAV/MP3/M4A trim with source SHA-256; actual NAudio `PlaybackStopped` callback loss (C04); mixed DPI/multiple monitors; WebView2 initialization/parse cancellation; R6.3.3 deferred-cleanup timeout/late-fault/cancel/race fault injection; M4A playback/listening on the current tree (historical acceptance only); playback responsiveness while resizing the Script window (the manual resize/display/highlight check passed, but concurrent playback during resize was not separately verified). The final uncommitted tree has not yet received hosted branch/PR CI. No commit, push, merge, version bump, tag or release is authorized by this acceptance record.
+### R6.6 test harness consistency (2026-12-02)
+
+R6.6 changed the three remaining non-atomic failure-counter increments in `tests/AudioPlayer.Tests/UiChecks.cs` to `Interlocked.Increment(ref failed)`. The source contains four atomic increments in total and no remaining `failed++`. Current source SHA-256: C406B833920716FBC320E2772AEB79B2482A22BE8D9C4F2E0A5175716EA94EC1.
+
+The targeted `.\tools\Test.ps1 -Suite UI` run passed 512 UI checks, 77 Core checks and 8 publishing safeguards (597 distinct assertions; zero failures). Valid-MP3 metadata checks were skipped because no local `audio/*.mp3` fixture was supplied. The run reported a temporary WebView2 cache still in use. This was not a Full suite, published-EXE check, workflow-smoke run or hosted CI run. The 597 checks overlap earlier R6.5 evidence and are not additive to the R6.5 total of 605.
+
+No production source, debounce interval, application version, tag or release changed. No commit, push or merge was performed.
 ## Historical evidence
 
 [Complete previous Testing.md](https://github.com/chenjing2000/audioplayer/blob/0331acbc680a47a76eccec1269ecadcae73d6c10/docs/Testing.md) at fixed commit `0331acbc680a47a76eccec1269ecadcae73d6c10` preserves every pre-compaction section, including unsuccessful CI/local runs, exact historical acceptance, manual checklists, PR #1–24 and R0–R4.5 logs/protocols. [Previous HANDOFF.md](https://github.com/chenjing2000/audioplayer/blob/0331acbc680a47a76eccec1269ecadcae73d6c10/docs/HANDOFF.md) preserves historical implementation notes. Use `git show 0331acbc680a47a76eccec1269ecadcae73d6c10:docs/Testing.md` to retrieve original text; historical “pending” headings do not describe current status. T05 final CI evidence is recorded in this live file. [2026-10-13 Health Check](Health-Check-2026-10-13.md) is historical only.

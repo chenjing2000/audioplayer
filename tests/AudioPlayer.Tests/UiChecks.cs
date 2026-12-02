@@ -57,7 +57,7 @@ internal static class UiChecks
                     catch (Exception ex)
                     {
                         Console.WriteLine("FAIL UI [" + name + "]: " + ex);
-                        failed++;
+                        Interlocked.Increment(ref failed);
                     }
                 }
 
@@ -77,42 +77,106 @@ internal static class UiChecks
 
                 async Task CheckPlaybackGateAsync()
                 {
-                    // Exercise the same production gate independently of the window's
-                    // asynchronous startup restoration. Verify the held command itself
-                    // entered the gate, rather than observing an unrelated busy command.
-                    using (var playbackSession = new PlaybackSession(app.Dispatcher))
+                    // Hold the action itself, independently of window startup and audio hardware.
+                    var playbackSession = new PlaybackSession(app.Dispatcher);
+                    var heldCommand = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var commandEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var commandFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var commandEvents = new List<string>();
+                    bool completionStateSynchronized = false;
+                    Action onStateChanged = () => commandEvents.Add("StateChanged");
+                    Action<double?> onReconcile = _ => commandEvents.Add("Reconcile");
+                    Action onCommandFinished = () =>
                     {
-                        var heldCommand = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                        bool firstRan = false, overlappingRan = false;
-                        Task firstCommand = playbackSession.RunActionAsync(() =>
+                        commandEvents.Add("CommandFinished");
+                        completionStateSynchronized = !playbackSession.IsBusy && playbackSession.ActiveOperation is null;
+                        commandFinished.TrySetResult();
+                    };
+                    playbackSession.StateChanged += onStateChanged;
+                    playbackSession.Reconcile += onReconcile;
+                    playbackSession.CommandFinished += onCommandFinished;
+                    Task firstCommand = Task.CompletedTask;
+                    int cleanupStarted = 0;
+                    void CleanupPlaybackSession()
+                    {
+                        if (Interlocked.Exchange(ref cleanupStarted, 1) != 0) return;
+                        playbackSession.CommandFinished -= onCommandFinished;
+                        playbackSession.StateChanged -= onStateChanged;
+                        playbackSession.Reconcile -= onReconcile;
+                        playbackSession.Dispose();
+                    }
+                    try
+                    {
+                        firstCommand = playbackSession.RunActionAsync(() =>
                         {
-                            firstRan = true;
+                            commandEntered.TrySetResult();
                             return heldCommand.Task;
                         });
-                        try
+                        await commandEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        Task? activeOperation = playbackSession.ActiveOperation;
+                        bool overlappingRan = false;
+                        await playbackSession.RunActionAsync(() =>
                         {
-                            await playbackSession.RunActionAsync(() =>
-                            {
-                                overlappingRan = true;
-                                return Task.CompletedTask;
-                            });
-                            Assert(firstRan && !firstCommand.IsCompleted && playbackSession.IsBusy &&
-                                playbackSession.ActiveOperation is not null && !overlappingRan,
-                                "Playback session rejects overlapping commands through the shared gate");
-                        }
-                        finally
-                        {
-                            heldCommand.TrySetResult();
-                            await firstCommand;
-                        }
+                            overlappingRan = true;
+                            return Task.CompletedTask;
+                        }).WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert(!firstCommand.IsCompleted && playbackSession.IsBusy &&
+                            activeOperation is not null && !activeOperation.IsCompleted && !overlappingRan &&
+                            !commandFinished.Task.IsCompleted && commandEvents.SequenceEqual(new[] { "StateChanged" }),
+                            "Playback session rejects overlapping commands through the shared gate");
+
+                        heldCommand.TrySetResult();
+                        await Task.WhenAll(firstCommand, commandFinished.Task).WaitAsync(TimeSpan.FromSeconds(5));
+                        Assert(activeOperation!.IsCompletedSuccessfully && firstCommand.IsCompletedSuccessfully &&
+                            completionStateSynchronized && !playbackSession.IsBusy && playbackSession.ActiveOperation is null &&
+                            commandEvents.SequenceEqual(new[] { "StateChanged", "Reconcile", "StateChanged", "CommandFinished" }),
+                            "Playback session asynchronous lifecycle completes work, reconciles state and publishes CommandFinished in order");
+
                         bool nextRan = false;
                         await playbackSession.RunActionAsync(() =>
                         {
                             nextRan = true;
                             return Task.CompletedTask;
-                        });
+                        }).WaitAsync(TimeSpan.FromSeconds(5));
                         Assert(nextRan && !playbackSession.IsBusy && playbackSession.ActiveOperation is null,
                             "Playback session releases the shared gate after command completion");
+                    }
+                    finally
+                    {
+                        heldCommand.TrySetResult();
+                        try { await firstCommand.WaitAsync(TimeSpan.FromSeconds(5)); }
+                        catch (TimeoutException ex) when (!firstCommand.IsCompleted)
+                        {
+                            // This fixture never loads audio. Its terminal cleanup only stops a
+                            // cross-thread-safe DispatcherTimer and disposes the unused engine.
+                            _ = firstCommand.ContinueWith(completed =>
+                            {
+                                try
+                                {
+                                    _ = completed.Exception; // Observe a late fault before cleanup.
+                                    CleanupPlaybackSession();
+                                }
+                                catch (Exception cleanupError)
+                                {
+                                    Interlocked.Increment(ref failed);
+                                    try
+                                    {
+                                        Console.Error.WriteLine(
+                                            "FAIL UI [playback gate deferred cleanup]: " + cleanupError);
+                                    }
+                                    catch
+                                    {
+                                        // Logging must not fault the cleanup continuation.
+                                    }
+                                }
+                            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                            throw new TimeoutException(
+                                "Playback gate outer task was still incomplete after 5 seconds; cleanup ownership transferred to its terminal continuation.", ex);
+                        }
+                        finally
+                        {
+                            if (firstCommand.IsCompleted) CleanupPlaybackSession();
+                        }
                     }
                 }
 
@@ -2203,12 +2267,52 @@ internal static class UiChecks
                         scriptPlayer.GetCurrentTime().TotalSeconds >= committedPosition &&
                         window.Controller.Session.PreviewPosition is null,
                         "Completed script navigation is consumed exactly once");
-                    window.Controller.Session.BeginPreview(6);
-                    stopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    if (window.Controller.Session.ActiveOperation is Task stoppingScript) await stoppingScript;
-                    Assert(!scriptPlayer.IsPlaying && !progressTimer.IsEnabled && slider.Value == 0 &&
-                        scriptPlayer.GetCurrentTime() == TimeSpan.Zero && !window.Controller.Session.PreviewTimerEnabled,
-                        "Stop cancels pending scroll seek without restarting");
+                    var stopSession = window.Controller.Session;
+                    Assert(!stopSession.IsBusy && !stopSession.IsClosing && stopSession.ActiveOperation is null,
+                        "Stop fixture has no unfinished session command");
+                    stopSession.BeginPreview(6);
+                    Assert(stopSession.PreviewPosition == 6 && stopSession.PreviewTimerEnabled,
+                        "Stop fixture establishes pending scroll preview");
+                    int stopClickCount = 0;
+                    var stopCommandFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    RoutedEventHandler observeStopClick = (_, _) => stopClickCount++;
+                    Action observeStopCommandFinished = () => stopCommandFinished.TrySetResult();
+                    stopButton.AddHandler(Button.ClickEvent, observeStopClick, handledEventsToo: true);
+                    stopSession.CommandFinished += observeStopCommandFinished;
+                    try
+                    {
+                        stopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        Task? stoppingScript = stopSession.ActiveOperation;
+                        try { await stopCommandFinished.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+                        catch (TimeoutException ex)
+                        {
+                            throw new TimeoutException("Stop CommandFinished did not arrive within 5 seconds.", ex);
+                        }
+                        Assert(stopClickCount == 1, "Stop Click fires exactly once");
+                        Assert(stoppingScript is null || stoppingScript.IsCompletedSuccessfully,
+                            stoppingScript is null ? "Stop command completes before ActiveOperation observation" :
+                            "Stop captured ActiveOperation completes normally" +
+                            (stoppingScript.IsCompletedSuccessfully ? "" :
+                                $": status={stoppingScript.Status}, exception={stoppingScript.Exception}"));
+                        var stopFailures = new[]
+                        {
+                            (Passed: !scriptPlayer.IsPlaying, Name: "!scriptPlayer.IsPlaying"),
+                            (Passed: !progressTimer.IsEnabled, Name: "!progressTimer.IsEnabled"),
+                            (Passed: slider.Value == 0, Name: "slider.Value == 0"),
+                            (Passed: scriptPlayer.GetCurrentTime() == TimeSpan.Zero, Name: "scriptPlayer.GetCurrentTime() == TimeSpan.Zero"),
+                            (Passed: !stopSession.PreviewTimerEnabled, Name: "!session.PreviewTimerEnabled"),
+                            (Passed: !stopSession.IsBusy, Name: "!session.IsBusy"),
+                            (Passed: stopSession.ActiveOperation is null, Name: "session.ActiveOperation is null"),
+                            (Passed: stopSession.PreviewPosition is null, Name: "session.PreviewPosition is null")
+                        }.Where(condition => !condition.Passed).Select(condition => condition.Name).ToArray();
+                        Assert(stopFailures.Length == 0, "Stop cancels pending scroll seek without restarting" +
+                            (stopFailures.Length == 0 ? "" : ": " + string.Join(", ", stopFailures)));
+                    }
+                    finally
+                    {
+                        stopButton.RemoveHandler(Button.ClickEvent, observeStopClick);
+                        stopSession.CommandFinished -= observeStopCommandFinished;
+                    }
                     if (window.Controller.Silence.AnalysisTask is Task seekAnalysis) await seekAnalysis;
                     await scriptPlayer.CloseAsync();
                     File.Delete(seekPath);
@@ -2433,7 +2537,7 @@ internal static class UiChecks
                     using (var file = new FileStream(closePath, FileMode.Open, FileAccess.Read, FileShare.None))
                         Assert(file.Length > 0, "Close during analysis releases analysis reader");
                 }
-                catch (Exception ex) { Console.WriteLine("FAIL UI [main window/playback or setup]: " + ex); failed++; }
+                catch (Exception ex) { Console.WriteLine("FAIL UI [main window/playback or setup]: " + ex); Interlocked.Increment(ref failed); }
                 finally
                 {
                     // Also clean up independent or auxiliary MainWindow fixtures left
@@ -2444,7 +2548,7 @@ internal static class UiChecks
                         catch (Exception ex)
                         {
                             Console.WriteLine("FAIL UI [window cleanup]: " + ex);
-                            failed++;
+                            Interlocked.Increment(ref failed);
                         }
                     }
                     Console.WriteLine($"UI tests: {passed} passed, {failed} failed");
