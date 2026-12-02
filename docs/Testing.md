@@ -836,4 +836,29 @@ Idle first round CPU differs by 12.3x from last; initialization/JIT/background w
 
 ### R3.4b — event-driven progress timer (P06)
 
-MainWindow derives scheduling from actual playing state, absence of preview and not closing. No unconditional constructor Start. UpdateProgressTimer called by existing RefreshUi (Session.StateChanged and folder-state notifications) and UpdateScriptButton (reader visibility); playing retains 25 ms with visible reader, otherwise 100 ms. Nonplaying stops timer, but state-change RefreshProgress still publishes current position and duration. No change to engine, natural-end events, preview debounce, drag/busy guard or reader reconciliation; during playing busy/drag the timer may remain active and refresh is suppressed as before. New device-independent tests check zero idle ticks and reader idle visibility; real device tests check start/natural-end, visible/hidden cadence, stop/preview/commit/cancel and paused seek/total-duration display. Existing close fault checks retained. `--benchmark-progress` now observes two 20 s rounds of automatic policy per stationary state, no manual timer toggles; historical manual ON/OFF baseline remains at 60293b7. Verify auto-off and zero ticks, report CPU without a hard threshold. CI/real-device and automatic-policy measurements pending.
+MainWindow derives scheduling from actual playing state, absence of preview and not closing. No unconditional constructor Start. UpdateProgressTimer called by existing RefreshUi (Session.StateChanged and folder-state notifications) and UpdateScriptButton (reader visibility); playing retains 25 ms with visible reader, otherwise 100 ms. Nonplaying stops timer, but state-change RefreshProgress still publishes current position and duration. No change to engine, natural-end events, preview debounce, drag/busy guard or reader reconciliation; during playing busy/drag the timer may remain active and refresh is suppressed as before. New device-independent tests check zero idle ticks and reader idle visibility; real device tests check start/natural-end, visible/hidden cadence, stop/preview/commit/cancel and paused seek/total-duration display. Existing close fault checks retained. `--benchmark-progress` now observes two 20 s rounds of automatic policy per stationary state, no manual timer toggles; historical manual ON/OFF baseline remains at 60293b7. Verify auto-off and zero ticks, report CPU without a hard threshold. Both R3.4b [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46768722297) and [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46768730479) at `efdb1c8` passed first attempts: 77 Core, 369 UI, 8 publishing safeguards, 4 EXE checks (458 distinct, zero failed). Windows automatic-policy measurement passed: all four idle/paused rounds zero ticks, CPU 15.625/656.250/0/31.250 ms; variance persists even without ticks, no reliable CPU or power reduction claim. Full device/reader interaction regression remains R6.
+
+Windows automatic-policy run at efdb1c8 (NT 10.0.26300.0, .NET 10.0.14, eight logical CPUs, Release):
+
+| State | Round | Wall ms | CPU ms | Ticks |
+|---|---:|---:|---:|---:|
+| Idle | 1 | 20005.937 | 15.625 | 0 |
+| Idle | 2 | 20001.369 | 656.250 | 0 |
+| Paused | 1 | 20001.112 | 0 | 0 |
+| Paused | 2 | 20002.021 | 31.250 | 0 |
+
+All four rounds auto-off and zero ticks, paused position unchanged. CPU outlier without timer callbacks; no reliable CPU/power saving estimate. Full device/reader interaction regression remains R6.
+
+### R3.5a/b — embedded reader review and performance baseline (P08)
+
+Opt-in --benchmark-reader from repository root, real embedded WebView2, 400x600 DIP reader, synthetic Script JSON, isolated temporary profile/settings, no audio device. 100 words per paragraph, 20 per sentence, 250 ms per word, punctuation; unique path and marker each round. One warm-up and three measured loads per 1000/10000/50000 words. Host load includes parsing, IPC, DOM, measurement and polling; synchronous measure() is separately timed after load, not a literal component of that wall-time measurement. 200 forward paint ticks, end-to-quarter rewind, 1000 forward/inverse lookup pairs. Validate representative paint values and geometry counts; switch back to 1000 words. JS timing excludes compositor/IPC, does not measure actual playback/rAF, resize presentation or process memory/leak freedom. Baseline tested locally on efdb1c8 plus the exact benchmark-only test changes before remote commit (connector rate-limit); test blob identity verified.
+
+Windows run: NT 10.0.26300.0, .NET 10.0.14, 8 logical CPUs, WebView2 158.0.4370.45, Release build succeeded, 2 setup assertions passed. Raw sample times (ms, each row three rounds):
+
+| Words | Load | Measure | Forward | Rewind | Lookup |
+|---:|---|---|---|---|---|
+| 1000 | 46.191,40.217,49.676 | 28.2,25.4,32 | 0.2,0.3,0.4 | 0.6,0.9,1.1 | 0.8,1.0,0.6 |
+| 10000 | 391.902,338.894,351.998 | 230,221.5,225.3 | 0.2,0.1,0.2 | 4.5,5.7,5.2 | 0.5,0.6,0.6 |
+| 50000 | 3514.800,3043.153,2915.171 | 2353.2,2293.1,2378.5 | 0.3,0.2,0.1 | 40.9,20.7,23 | 0.8,2.5,0.8 |
+
+DOM counts 2080/20710/103510; rects and units match 1000/10000/50000. Switch back: load 126.572, measure 17.6, forward 0.1, rewind 0.4, lookup 0.4 ms, DOM 2080 and 1000 rects/units, heap estimate 41758512 B. Heap estimates fluctuate (not forced GC, not a leak test). Geometry median grows 10.44x for 5x words from 10000 to 50000; likely worthwhile to investigate interleaved layout reads and SVG writes, not established causal diagnosis. Retain incremental paint, rewind, interpolation, rAF, coalescing and memory management; no measured benefit from modifying those. Proposed candidate batches detached SVG rects per paragraph after punctuation measurement; ABBA with identical test harness, existing WebView2 punctuation/wrap/reflow/seek regressions and no new application abstraction. Regular CI pending.

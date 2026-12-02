@@ -28,7 +28,7 @@ internal static class UiChecks
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
-    public static Task<int> RunAsync(string audioFolder, bool benchmarkProgress = false)
+    public static Task<int> RunAsync(string audioFolder, bool benchmarkProgress = false, bool benchmarkReader = false)
     {
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
@@ -60,12 +60,13 @@ internal static class UiChecks
                     double expectedTop = Math.Round(workArea.Top + (workArea.Height - window.Height) / 2);
                     Assert(Math.Abs(window.Left - expectedLeft) < 0.01 && Math.Abs(window.Top - expectedTop) < 0.01, "Window starts centered with rounded coordinates");
                     window.ShowInTaskbar = false; window.ShowActivated = false;
-                    if (!benchmarkProgress) { window.Left = -20000; window.Top = -20000; }
+                    if (!benchmarkProgress && !benchmarkReader) { window.Left = -20000; window.Top = -20000; }
                     window.Show();
                     if (window.Controller.Session.ActiveOperation is Task startupAction) await startupAction;
-                    if (benchmarkProgress)
+                    if (benchmarkProgress || benchmarkReader)
                     {
-                        await MeasureProgressTimerAsync(window, audioFolder);
+                        if (benchmarkReader) await MeasureReaderAsync(window, audioFolder);
+                        else await MeasureProgressTimerAsync(window, audioFolder);
                         var benchmarkClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         window.Closed += (_, _) => benchmarkClosed.TrySetResult();
                         window.Close();
@@ -2337,6 +2338,134 @@ internal static class UiChecks
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
         return done.Task;
+    }
+
+    // Opt-in baseline against the actual embedded page, not a rewritten reader.
+    private static async Task MeasureReaderAsync(MainWindow owner, string folder)
+    {
+        var readerWindow = new ScriptWindow(Path.Combine(folder, "webview2"))
+        {
+            Owner = owner, Width = 400, Height = 600, ShowActivated = false
+        };
+        try
+        {
+            readerWindow.Show();
+            var readyDeadline = DateTime.UtcNow.AddSeconds(60);
+            while (!readerWindow.ReaderReady && readerWindow.ReaderFailure is null && DateTime.UtcNow < readyDeadline)
+                await Task.Delay(50);
+            if (!readerWindow.ReaderReady)
+                throw new InvalidOperationException(readerWindow.ReaderFailure ?? "Reader ready timeout.");
+            var reader = (Microsoft.Web.WebView2.Wpf.WebView2)readerWindow.FindName("Reader");
+            var core = reader.CoreWebView2;
+            Console.WriteLine($"BENCHMARK | {Environment.OSVersion} | .NET {Environment.Version} | logical CPU {Environment.ProcessorCount}");
+            Console.WriteLine($"P08 | WebView2 {core.Environment.BrowserVersionString}; visible reader; synthetic Script JSON; 1 warm-up + 3 measured loads per size; no audio device required");
+
+            // Every load has a different directory and marker. SetAudio must
+            // actually parse and render the new article rather than reuse it.
+            string Prepare(int count, int round)
+            {
+                string directory = Path.Combine(folder, $"article-{count}-{round}");
+                Directory.CreateDirectory(directory);
+                string marker = $"marker{count}r{round}";
+                var paragraphs = Enumerable.Range(0, count / 100).Select(p =>
+                    Enumerable.Range(0, 5).Select(s =>
+                    {
+                        int first = p * 100 + s * 20;
+                        string[] words = Enumerable.Range(first, 20)
+                            .Select(i => i == 0 ? marker : i % 3 == 0 ? "alpha" : i % 3 == 1 ? "beta" : "gamma").ToArray();
+                        return new
+                        {
+                            text = string.Join(" ", words) + ".",
+                            timed_units = words.Select((word, i) => new object[] { word, (first + i) * 0.25, (first + i + 1) * 0.25 }).ToArray()
+                        };
+                    }).ToArray()).ToArray();
+                File.WriteAllText(Path.Combine(directory, "fixture.script.json"),
+                    System.Text.Json.JsonSerializer.Serialize(new { filetype = "script", title = marker, paragraphs }));
+                return Path.Combine(directory, "fixture.wav"); // ScriptContent only needs the directory.
+            }
+
+            async Task<double> LoadAsync(int count, int round)
+            {
+                string path = Prepare(count, round);
+                string marker = $"marker{count}r{round}";
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                readerWindow.SetAudio(path);
+                var deadline = DateTime.UtcNow.AddMinutes(3);
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (readerWindow.ReaderFailure is { } failure) throw new InvalidOperationException(failure);
+                    string loaded = await core.ExecuteScriptAsync(
+                        $"document.querySelector('.timed')?.textContent === '{marker}' && geometry.length === {count} && measureFrame === 0")
+                        .WaitAsync(TimeSpan.FromMinutes(3));
+                    if (loaded == "true") return watch.Elapsed.TotalMilliseconds;
+                    await Task.Delay(20);
+                }
+                throw new TimeoutException($"Reader did not finish rendering {count} timed words.");
+            }
+
+            const string probe = """
+                (() => {
+                    const n = geometry.length;
+                    if (n !== document.querySelectorAll('.timed').length || n === 0) throw new Error('unit count');
+                    const duration = n * 0.25, middle = duration / 2, quarter = duration / 4 + 0.125;
+                    function time(action) { const start = performance.now(); action(); return performance.now() - start; }
+                    // Synchronous geometry rebuild at the current viewport; no GPU/presentation timing.
+                    const measureMs = time(() => measure());
+                    if (geometry.length !== n) throw new Error('measure count');
+                    paintAt(0, true); paintAt(middle, false);
+                    const forwardMs = time(() => {
+                        for (let i = 1; i <= 200; i++) paintAt(middle + i * 0.025, false);
+                    });
+                    const completed = Math.round((middle + 5) * 4);
+                    if (geometry[completed - 1].last !== 1 || geometry[completed].last !== 0) throw new Error('forward state');
+                    paintAt(duration, false);
+                    const rewindMs = time(() => paintAt(quarter, false));
+                    const active = Math.floor(quarter * 4);
+                    if (geometry[active].last !== 0.5 || geometry[n - 1].last !== 0) throw new Error('rewind state');
+                    // Exercise the existing forward/inverse lookup, not actual scrolling or rAF cadence.
+                    const height = window.innerHeight, extent = document.documentElement.scrollHeight;
+                    if (extent <= height || followAnchors.length < 2) throw new Error('scroll fixture');
+                    let valid = true;
+                    const lookupMs = time(() => {
+                        for (let i = 0; i < 1000; i++) {
+                            const offset = followOffset(duration * i / 1000, height, extent);
+                            if (!Number.isFinite(offset) || !Number.isFinite(timeAtOffset(offset, height, extent))) valid = false;
+                        }
+                    });
+                    if (!valid) throw new Error('scroll lookup');
+                    paintAt(0, true);
+                    return {units:n, measureMs, forwardMs, rewindMs, lookupMs,
+                        domElements:document.getElementsByTagName('*').length,
+                        rects:document.querySelectorAll('svg.paint rect').length,
+                        heapBytes:performance.memory?.usedJSHeapSize ?? null};
+                })()
+                """;
+            Console.WriteLine("P08 | load wall time includes file parse/IPC/render/polling; JS durations exclude IPC and compositor; forward=200 ticks, lookup=1000 pairs; heap optional and not a leak test");
+            foreach (int count in new[] { 1000, 10000, 50000 })
+            {
+                for (int round = 0; round <= 3; round++)
+                {
+                    double loadMs = await LoadAsync(count, round);
+                    string result = await core.ExecuteScriptAsync(probe).WaitAsync(TimeSpan.FromMinutes(3));
+                    using var parsed = System.Text.Json.JsonDocument.Parse(result);
+                    if (parsed.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object ||
+                        parsed.RootElement.GetProperty("units").GetInt32() != count)
+                        throw new InvalidOperationException($"Reader benchmark probe failed: {result}");
+                    if (round > 0)
+                        Console.WriteLine(FormattableString.Invariant($"BENCHMARK | P08-reader-{count} | round={round} | load-ms={loadMs:F3} | {result}"));
+                }
+            }
+            // Return from the largest article to the smallest in the same WebView.
+            // Check active DOM/geometry size; this cannot establish garbage collection.
+            double switchMs = await LoadAsync(1000, 4);
+            string switched = await core.ExecuteScriptAsync(probe).WaitAsync(TimeSpan.FromMinutes(3));
+            using var final = System.Text.Json.JsonDocument.Parse(switched);
+            if (final.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object ||
+                final.RootElement.GetProperty("units").GetInt32() != 1000)
+                throw new InvalidOperationException("Reader switch probe failed.");
+            Console.WriteLine(FormattableString.Invariant($"BENCHMARK | P08-switch-back-1000 | load-ms={switchMs:F3} | {switched}"));
+        }
+        finally { readerWindow.CloseForOwner(); }
     }
 
     // Opt-in only. Observe the production timer policy without overriding it.

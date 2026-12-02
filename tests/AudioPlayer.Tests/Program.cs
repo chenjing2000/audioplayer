@@ -10,6 +10,26 @@ using PlayerEngine = global::AudioPlayer.Playback.PlaybackEngine;
 using NAudio.Wave;
 using System.IO;
 
+if (args.Contains("--benchmark-reader"))
+{
+    string folder = Path.Combine(Path.GetTempPath(), "audioplayer-reader-benchmark-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try { return await UiChecks.RunAsync(folder, benchmarkReader: true); }
+    finally
+    {
+        // WebView2 can release its profile files shortly after the window closes.
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            try { Directory.Delete(folder, true); break; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 19) Console.WriteLine("Temporary benchmark directory still in use: " + folder);
+                else await Task.Delay(250);
+            }
+        }
+    }
+}
+
 if (args.Contains("--benchmark-progress"))
 {
     string folder = Path.Combine(Path.GetTempPath(), "audioplayer-progress-benchmark-" + Guid.NewGuid().ToString("N"));
