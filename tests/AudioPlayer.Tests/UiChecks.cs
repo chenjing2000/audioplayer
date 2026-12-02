@@ -49,45 +49,23 @@ internal static class UiChecks
                     passed++;
                     Console.WriteLine("PASS UI " + message);
                 }
-                try
+                async Task RunScenarioAsync(string name, Func<Task> scenario)
                 {
-                    var settingsStore = new SettingsStore(Path.Combine(audioFolder, "UiPlayer-" + Guid.NewGuid().ToString("N") + ".settings.json"));
-                    ScriptWindow? nextReader = null;
-                    window = new MainWindow(settingsStore, scriptWindowFactory: () => nextReader ?? throw new InvalidOperationException("Missing test reader fixture"));
-                    Assert(File.Exists(settingsStore.FilePath), "First launch initializes settings file");
-                    Rect workArea = SystemParameters.WorkArea;
-                    double expectedLeft = Math.Round(workArea.Left + (workArea.Width - window.Width) / 2);
-                    double expectedTop = Math.Round(workArea.Top + (workArea.Height - window.Height) / 2);
-                    Assert(Math.Abs(window.Left - expectedLeft) < 0.01 && Math.Abs(window.Top - expectedTop) < 0.01, "Window starts centered with rounded coordinates");
-                    window.ShowInTaskbar = false; window.ShowActivated = false;
-                    if (!benchmarkProgress && !benchmarkReader) { window.Left = -20000; window.Top = -20000; }
-                    window.Show();
-                    if (window.Controller.Session.ActiveOperation is Task startupAction) await startupAction;
-                    if (benchmarkProgress || benchmarkReader)
+                    Console.WriteLine("RUN UI scenario: " + name);
+                    try { await scenario(); }
+                    catch (Exception ex)
                     {
-                        if (benchmarkReader) await MeasureReaderAsync(window, audioFolder);
-                        else await MeasureProgressTimerAsync(window, audioFolder);
-                        var benchmarkClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                        window.Closed += (_, _) => benchmarkClosed.TrySetResult();
-                        window.Close();
-                        await benchmarkClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                        return;
+                        Console.WriteLine("FAIL UI [" + name + "]: " + ex);
+                        failed++;
                     }
-                    var progressTimer = Field<DispatcherTimer>(window, "timer")!;
-                    int idleTicks = 0;
-                    EventHandler countIdleTick = (_, _) => idleTicks++;
-                    progressTimer.Tick += countIdleTick;
-                    try
-                    {
-                        await Task.Delay(350);
-                        Assert(!progressTimer.IsEnabled && idleTicks == 0,
-                            "Idle window does not schedule periodic progress refresh");
-                    }
-                    finally { progressTimer.Tick -= countIdleTick; }
+                }
+
+                async Task CheckPlaybackGateAsync()
+                {
                     // Exercise the same production gate independently of the window's
                     // asynchronous startup restoration. Verify the held command itself
                     // entered the gate, rather than observing an unrelated busy command.
-                    using (var playbackSession = new PlaybackSession(window.Dispatcher))
+                    using (var playbackSession = new PlaybackSession(app.Dispatcher))
                     {
                         var heldCommand = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         bool firstRan = false, overlappingRan = false;
@@ -121,6 +99,730 @@ internal static class UiChecks
                         Assert(nextRan && !playbackSession.IsBusy && playbackSession.ActiveOperation is null,
                             "Playback session releases the shared gate after command completion");
                     }
+                }
+
+                async Task CheckReaderAsync()
+                {
+                    ScriptWindow? nextReader = null;
+                    var readerOwner = new MainWindow(
+                        new SettingsStore(Path.Combine(audioFolder, "UiReader-" + Guid.NewGuid().ToString("N") + ".settings.json")),
+                        scriptWindowFactory: () => nextReader ?? throw new InvalidOperationException("Missing test reader fixture"))
+                    { ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = -20000 };
+                    try
+                    {
+                        readerOwner.Show();
+                        if (readerOwner.Controller.Session.ActiveOperation is Task startup) await startup;
+                        var progressTimer = Field<DispatcherTimer>(readerOwner, "timer")!;
+                    // Real WebView2 integration runs independently of audio hardware.
+                    string? runtimeVersion = null;
+                    try { runtimeVersion = Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString(); }
+                    catch (Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException) { }
+                    if (string.IsNullOrWhiteSpace(runtimeVersion))
+                        Console.WriteLine("SKIP UI script reader integration: WebView2 Runtime unavailable.");
+                    else
+                    {
+                        string readerFolder = Path.Combine(Path.GetTempPath(), "script-reader-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(readerFolder);
+                        var readerWindow = new ScriptWindow(Path.Combine(readerFolder, "cache"))
+                            { Owner = readerOwner, Height = 400, ShowActivated = false, Left = -10000, Top = -10000 };
+                        try
+                        {
+                            File.WriteAllText(Path.Combine(readerFolder, "arbitrary.script.json"),
+                                """{"filetype":"script","title":"Reader test","paragraphs":[[{"text":"Hello, world.","timed_units":[["Hello",1,3],["world",0,2]]}]]}""");
+                            readerWindow.SetAudio(Path.Combine(readerFolder, "sample.wav"));
+                            readerWindow.Show();
+                            // A cold WebView2 profile on a hosted Windows runner can take
+                            // longer than a local startup. Keep a finite deadline and
+                            // fail immediately when the reader reports an actual error.
+                            var deadline = DateTime.UtcNow.AddSeconds(60);
+                            while (!readerWindow.ReaderReady && readerWindow.ReaderFailure is null && DateTime.UtcNow < deadline)
+                                await Task.Delay(100);
+                            Assert(readerWindow.ReaderReady, readerWindow.ReaderReady
+                                ? "Embedded WebView2 reader completes ready handshake"
+                                : "Embedded WebView2 reader failed: " + (readerWindow.ReaderFailure ?? "no ready message within 60 seconds"));
+                            var reader = (Microsoft.Web.WebView2.Wpf.WebView2)readerWindow.FindName("Reader");
+                            string renderedScriptText = "";
+                            deadline = DateTime.UtcNow.AddSeconds(25);
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                renderedScriptText = await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text').textContent");
+                                if (renderedScriptText.Contains("Hello, world.")) break;
+                                await Task.Delay(100);
+                            }
+                            Assert(renderedScriptText == "\"Hello, world.\"", "Embedded WebView2 reader renders Script JSON once without duplicate text");
+                            string defaultFont = await reader.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.documentElement).fontFamily==='Newsreader, Georgia, serif'");
+                            Assert(defaultFont == "true", "Reader default font is Newsreader with Georgia and generic serif fallback only");
+                            await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text p').style.width='160px'");
+                            readerWindow.SetAppearance(new ScriptAppearance
+                                { Font = "Source Serif 4", FontSize = 40, LineHeight = 1.65, ParagraphAfter = 0, FirstLineIndent = 5 });
+                            string newAppearance = "";
+                            deadline = DateTime.UtcNow.AddSeconds(10);
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                newAppearance = await reader.CoreWebView2.ExecuteScriptAsync(
+                                    """
+                                    (() => {
+                                      const root=document.documentElement, p=document.querySelector('#text p');
+                                      const base=p.querySelector('svg.paint').getBoundingClientRect();
+                                      const spans=[...p.querySelectorAll('.timed')].sort((a,b)=>Number(a.dataset.start)-Number(b.dataset.start));
+                                      const near=(a,b)=>Math.abs(a-b)<0.5;
+                                      const centers=[];
+                                      const validGeometry=geometry.length===spans.length && geometry.every((u,i)=>{
+                                        const range=document.createRange();range.selectNodeContents(spans[i]);
+                                        const rects=[...range.getClientRects()].filter(r=>r.width>0.25&&r.height>0.25)
+                                          .sort((a,b)=>a.top-b.top||a.left-b.left);
+                                        centers.push(...rects.map(r=>r.top+window.scrollY+r.height/2));
+                                        return rects.length>0 && rects.length===u.segments.length && u.total>0 &&
+                                          u.segments.every((s,j)=>near(s.width,rects[j].width) &&
+                                            near(s.element.x.baseVal.value,rects[j].left-base.left) &&
+                                            near(s.element.y.baseVal.value,rects[j].top-base.top-1) &&
+                                            near(s.element.height.baseVal.value,rects[j].height+2));
+                                      });
+                                      const actual={fontFamily:getComputedStyle(root).fontFamily,
+                                        fontSize:root.style.fontSize,lineHeight:root.style.lineHeight,
+                                        paragraphAfter:getComputedStyle(p).marginBottom,indent:getComputedStyle(p).textIndent,
+                                        measureFrame,units:geometry.length,anchors:followAnchors.length,
+                                        wrapped:centers.some(y=>Math.abs(y-centers[0])>2),
+                                        validGeometry,validAnchors:followAnchors.every(a=>centers.some(y=>near(y,a.y)))};
+                                      return (actual.fontFamily==='"Source Serif 4", Georgia, serif' &&
+                                        actual.fontSize==='40px' && actual.lineHeight==='1.65' &&
+                                        actual.paragraphAfter==='0px' && actual.indent==='200px' &&
+                                        actual.measureFrame===0 && actual.units===2 && actual.anchors>0 &&
+                                        actual.wrapped && actual.validGeometry && actual.validAnchors) || actual;
+                                    })()
+                                    """);
+                                if (newAppearance == "true") break;
+                                await Task.Delay(50);
+                            }
+                            Assert(newAppearance == "true", "Reader applies custom subtitle font and numeric values and recomputes geometry and anchors: " + newAppearance);
+                            await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text p').style.removeProperty('width')");
+                            readerWindow.SetAppearance(new ScriptAppearance());
+                            deadline = DateTime.UtcNow.AddSeconds(10);
+                            string restoredAppearance = "";
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                restoredAppearance = await reader.CoreWebView2.ExecuteScriptAsync(
+                                    """
+                                    (() => {
+                                      const root=document.documentElement, p=document.querySelector('#text p');
+                                      const actual={fontFamily:getComputedStyle(root).fontFamily,
+                                        fontSize:root.style.fontSize,lineHeight:root.style.lineHeight,
+                                        paragraphAfter:getComputedStyle(p).marginBottom,indent:getComputedStyle(p).textIndent,
+                                        measureFrame,units:geometry.length};
+                                      return (actual.fontFamily==='Newsreader, Georgia, serif' &&
+                                        actual.fontSize==='17px' && actual.lineHeight==='1.6' &&
+                                        actual.paragraphAfter==='16px' && actual.indent==='34px' &&
+                                        actual.measureFrame===0 && actual.units===2) || actual;
+                                    })()
+                                    """);
+                                if (restoredAppearance == "true") break;
+                                await Task.Delay(50);
+                            }
+                            Assert(restoredAppearance == "true", "Reader reapplies default appearance before playback regression checks: " + restoredAppearance);
+                            string measured = await reader.CoreWebView2.ExecuteScriptAsync(
+                                "measure(); update({position:1.5,playing:false,reset:false},true); geometry.length===2 && geometry[0].last===0.75 && geometry[1].last===0.25");
+                            Assert(measured == "true", "Reader paints overlapping out-of-order intervals");
+                            string backgroundPaint = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const p=body.querySelector('p'), layer=p.querySelector('svg.paint'), timed=p.querySelector('.timed');
+                                  return p.textContent==='Hello, world.' && !p.querySelector('clipPath') &&
+                                    getComputedStyle(p).isolation==='isolate' && getComputedStyle(layer).zIndex==='-1' &&
+                                    getComputedStyle(layer).pointerEvents==='none' &&
+                                    getComputedStyle(timed).color===getComputedStyle(p).color &&
+                                    getComputedStyle(layer.querySelector('rect')).fill==='rgb(246, 237, 194)' &&
+                                    getComputedStyle(layer.querySelector('rect')).shapeRendering.toLowerCase()==='crispedges' &&
+                                    geometry.every(u=>u.segments.every(s=>Math.abs(s.element.width.baseVal.value-s.painted)<0.01));
+                                })()
+                                """);
+                            Assert(backgroundPaint == "true", "Reader paints background rectangles beneath a single unchanged text layer");
+                            string scriptPunctuation = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const p=body.querySelector('p'), savedPlayback=playback;
+                                  const spans=[...p.querySelectorAll('.timed')];
+                                  const near=(a,b)=>Math.abs(a-b)<0.02;
+                                  const x=s=>s.element.x.baseVal.value;
+                                  const range=document.createRange();
+                                  try {
+                                    if(spans.length!==2 || spans[0].textContent!=='Hello' || spans[1].textContent!=='world' ||
+                                      geometry.length!==2 || geometry.some(u=>u.segments.length!==1))return 'layout';
+                                    const [world,hello]=geometry.map(u=>u.segments[0]);
+                                    range.setStart(spans[1].nextSibling,0);range.setEnd(spans[1].nextSibling,1);
+                                    const period=range.getBoundingClientRect().right-spans[1].getBoundingClientRect().right;
+                                    if(period<=0 || !near(world.trailingGap,period) || hello.trailingGap<=0 ||
+                                      !near(x(hello)+hello.width+hello.trailingGap,x(world)))return 'geometry';
+                                    paintAt(1.5,false);
+                                    if(!near(world.painted,world.width*0.75) || !near(hello.painted,hello.width*0.25))return 'partial';
+                                    paintAt(2,false);
+                                    if(!near(world.painted,world.width+period) || !near(hello.painted,hello.width/2))return 'period';
+                                    paintAt(3,false);
+                                    if(!near(hello.painted,hello.width+hello.trailingGap) ||
+                                      !near(world.painted,world.width+period))return 'comma';
+                                    return true;
+                                  } finally {
+                                    playback=savedPlayback;measure();
+                                  }
+                                })()
+                                """);
+                            Assert(scriptPunctuation == "true", "Loaded Script JSON paints punctuation on document-order units despite overlapping out-of-order timestamps: " + scriptPunctuation);
+                            string rewind = await reader.CoreWebView2.ExecuteScriptAsync(
+                                "update({position:2.5,playing:false,reset:false},true); update({position:0.5,playing:false,reset:false},true); geometry[0].last===0.25 && geometry[1].segments.every(s=>s.painted===0)");
+                            Assert(rewind == "true", "Reader rewinds previously painted intervals");
+                            string cleared = await reader.CoreWebView2.ExecuteScriptAsync(
+                                "update({position:0,playing:false,reset:true},true); geometry.every(u=>u.segments.every(s=>s.painted===0))");
+                            Assert(cleared == "true", "Reader reset clears painted intervals");
+
+                            string joinedBackground = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const saved=[...body.childNodes], savedPlayback=playback;
+                                  const p=document.createElement('p'), wrap=document.createElement('p');
+                                  const word=(text,start)=>'<span class="timed" data-start="'+start+'" data-end="'+(start+1)+'">'+text+'</span>';
+                                  const sentence=text=>'<span class="sentence">'+text+'</span>';
+                                  p.style.cssText='width:1000px;white-space:nowrap;text-indent:0';
+                                  wrap.style.cssText='width:4em;text-indent:0';
+                                  p.innerHTML=sentence(word('Alpha',0)+' '+word('beta',1))+' '+
+                                    sentence(word('gamma',2)+' untimed '+word('delta',3)+', '+word('epsilon',4));
+                                  wrap.innerHTML=sentence(word('Alpha',5)+' '+word('Beta',6));
+                                  const layer=()=>{const svg=document.createElementNS(ns,'svg');svg.setAttribute('class','paint');return svg;};
+                                  p.append(layer());wrap.append(layer());
+                                  const near=(a,b)=>Math.abs(a-b)<0.02;
+                                  try {
+                                    body.replaceChildren(p,wrap);measure();
+                                    if(geometry.length!==7 || geometry.some(u=>u.segments.length!==1))return false;
+                                    const [a,b,c,d,e,f,g]=geometry.map(u=>u.segments[0]);
+                                    const x=s=>s.element.x.baseVal.value;
+                                    if(a.trailingGap<=0 || b.trailingGap<=0 ||
+                                      !near(x(a)+a.width+a.trailingGap,x(b)) ||
+                                      !near(x(b)+b.width+b.trailingGap,x(c)) ||
+                                      d.trailingGap<=0 || !near(x(d)+d.width+d.trailingGap,x(e)) ||
+                                      [c,e,f,g].some(s=>s.trailingGap!==0) ||
+                                      near(f.element.y.baseVal.value,g.element.y.baseVal.value))return false;
+                                    paintAt(0.5,false);
+                                    if(!near(a.painted,a.width/2) || b.painted!==0)return false;
+                                    paintAt(1,false);
+                                    if(!near(a.painted,a.width+a.trailingGap) || b.painted!==0)return false;
+                                    paintAt(2.5,false);
+                                    if(!near(b.painted,b.width+b.trailingGap) || !near(c.painted,c.width/2))return false;
+                                    paintAt(7,false);
+                                    if(body.querySelectorAll('svg.paint rect').length!==7 ||
+                                      !near(c.painted,c.width) || !near(d.painted,d.width+d.trailingGap) ||
+                                      !near(f.painted,f.width))return false;
+                                    paintAt(0.5,false);
+                                    if(!near(a.painted,a.width/2) || geometry.slice(1).some(u=>u.segments.some(s=>s.painted!==0)))return false;
+                                    // Reflow the same words onto one line and recompute the bridge.
+                                    wrap.style.width='1000px';measure();
+                                    const [left,right]=geometry.slice(5).map(u=>u.segments[0]);
+                                    if(left.trailingGap<=0 || !near(x(left)+left.width+left.trailingGap,x(right)))return false;
+                                    // A single long timed unit wraps; only its last segment joins the next word.
+                                    wrap.style.cssText='font-family:monospace;width:8ch;text-indent:0';
+                                    wrap.innerHTML=sentence(word('ABCDEFGHIJK',5)+' '+word('xy',6));
+                                    wrap.append(layer());measure();
+                                    const unit=geometry[5], next=geometry[6].segments[0];
+                                    if(unit.segments.length!==2 || geometry[6].segments.length!==1)return false;
+                                    const [first,last]=unit.segments;
+                                    if(first.trailingGap!==0 || last.trailingGap<=0 ||
+                                      near(first.element.y.baseVal.value,last.element.y.baseVal.value) ||
+                                      !near(last.element.y.baseVal.value,next.element.y.baseVal.value) ||
+                                      !near(x(last)+last.width+last.trailingGap,x(next)))return false;
+                                    paintAt(5+first.width/(2*unit.total),false);
+                                    if(!near(first.painted,first.width/2) || last.painted!==0)return false;
+                                    paintAt(5+(first.width+last.width/2)/unit.total,false);
+                                    if(!near(first.painted,first.width) || !near(last.painted,last.width/2))return false;
+                                    paintAt(6,false);
+                                    if(!near(first.painted,first.width) || !near(last.painted,last.width+last.trailingGap) ||
+                                      next.painted!==0 || body.querySelectorAll('svg.paint rect').length!==8)return false;
+                                    paintAt(5.5,false);
+                                    if(!near(first.painted,unit.total/2) || last.painted!==0 || next.painted!==0)return false;
+                                    paintAt(7,false);paintAt(0,true);
+                                    return geometry.every(u=>u.segments.every(s=>s.painted===0));
+                                  } finally {
+                                    body.replaceChildren(...saved);playback=savedPlayback;measure();
+                                  }
+                                })()
+                                """);
+                            Assert(joinedBackground == "true", "Reader joins allowed same-line gaps, preserves word timing across wraps, leaves untimed text unpainted, and recomputes after reflow");
+
+                            string punctuationBackground = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const saved=[...body.childNodes],savedPlayback=playback;
+                                  const p=document.createElement('p');
+                                  const word=(text,start)=>'<span class="timed" data-start="'+start+'" data-end="'+(start+1)+'">'+text+'</span>';
+                                  const near=(a,b)=>Math.abs(a-b)<0.02;
+                                  const x=s=>s.element.x.baseVal.value;
+                                  function arrange(content,width='1000px',nowrap=true){
+                                    p.style.cssText='font-family:monospace;text-indent:0;width:'+width+';white-space:'+(nowrap?'nowrap':'normal');
+                                    p.innerHTML=content;
+                                    const svg=document.createElementNS(ns,'svg');svg.setAttribute('class','paint');p.append(svg);
+                                    body.replaceChildren(p);measure();paintAt(0,true);
+                                  }
+                                  function punctuationRight(span,node,length){
+                                    const range=document.createRange();
+                                    range.setStart(node,0);range.setEnd(node,length);
+                                    return Math.max(...[...range.getClientRects()].map(r=>r.right))-span.getBoundingClientRect().right;
+                                  }
+                                  try {
+                                    for(const marks of [',','.',';',':','?','!','…','...','?!','!!']){
+                                      arrange('<span class="sentence">'+word('Alpha',0)+marks+' '+word('Beta',1)+'</span>');
+                                      const [a,b]=geometry.map(u=>u.segments[0]);
+                                      if(a.trailingGap<=0 || !near(x(a)+a.width+a.trailingGap,x(b)) ||
+                                         b.trailingGap!==0 || p.querySelectorAll('svg rect').length!==2)return 'bridge '+marks;
+                                      paintAt(0.99,false);
+                                      if(!near(a.painted,a.width*0.99) || b.painted!==0)return 'partial '+marks;
+                                      paintAt(1,false);
+                                      if(!near(a.painted,a.width+a.trailingGap) || b.painted!==0)return 'complete '+marks;
+                                      paintAt(0.5,false);
+                                      if(!near(a.painted,a.width/2) || b.painted!==0)return 'rewind '+marks;
+                                    }
+                                    for(const [suffix,count,next] of [
+                                      ['...',3,false],['?! ',2,false],[',"',1,true],
+                                      [', untimed ',1,true],['— ',0,true],[' (',0,true],['"!',0,false]
+                                    ]){
+                                      arrange('<span class="sentence">'+word('Alpha',0)+suffix+(next?word('Beta',1):'')+'</span>');
+                                      const span=p.querySelector('.timed'),a=geometry[0].segments[0];
+                                      const expected=count?punctuationRight(span,span.nextSibling,count):0;
+                                      if((count && expected<=0) || !near(a.trailingGap,expected))return 'prefix '+suffix;
+                                      paintAt(1,false);
+                                      if(!near(a.painted,a.width+expected))return 'prefix paint '+suffix;
+                                    }
+                                    // A line-ending comma is measured without crossing to the next line.
+                                    arrange('<span class="sentence">'+word('Alpha',0)+', '+word('Beta',1)+'</span>','8ch',false);
+                                    let [a,b]=geometry.map(u=>u.segments[0]);
+                                    const span=p.querySelector('.timed');
+                                    const expected=punctuationRight(span,span.nextSibling,1);
+                                    if(expected<=0 || !near(a.trailingGap,expected) ||
+                                      near(a.element.y.baseVal.value,b.element.y.baseVal.value))return 'line end';
+                                    p.style.width='1000px';measure();
+                                    [a,b]=geometry.map(u=>u.segments[0]);
+                                    if(!near(x(a)+a.width+a.trailingGap,x(b)))return 'reflow';
+                                    // Preserve explicit line breaks for deterministic punctuation layouts;
+                                    // the long timed word still wraps naturally at a narrow width.
+                                    for(const [text,marks,width,expectedCount] of [
+                                      ['Alpha','?\n!...','1000px',1],
+                                      ['Alpha','\n?!...','1000px',0],
+                                      ['Alpha','? \n!...','1000px',1],
+                                      ['ABCDEFGHIJK','?!','8ch',2]
+                                    ]){
+                                      arrange('<span class="sentence">'+word(text,0)+marks+'</span>',width,false);
+                                      p.style.whiteSpace='pre-line';measure();
+                                      const unit=geometry[0],last=unit.segments.at(-1),timed=p.querySelector('.timed');
+                                      const r=document.createRange();r.selectNodeContents(timed);
+                                      const lastRect=[...r.getClientRects()].at(-1);
+                                      const node=timed.nextSibling;
+                                      let right=lastRect.right,count=0,offLine=0;
+                                      for(let i=0;i<marks.length;i++){
+                                        if(/\s/u.test(marks[i]))continue;
+                                        r.setStart(node,i);r.setEnd(node,i+1);
+                                        const rect=r.getBoundingClientRect();
+                                        if(rect.width<=0)continue;
+                                        if(Math.abs(rect.top-lastRect.top)<2){
+                                          count++;right=Math.max(right,rect.right);
+                                        }else offLine++;
+                                      }
+                                      if(count!==expectedCount || count+offLine!==marks.replace(/\s/gu,'').length ||
+                                        (marks.includes('\n')?offLine===0:unit.segments.length<2))return 'wrap fixture '+text+': '+count+'/'+offLine;
+                                      if(!near(last.trailingGap,right-lastRect.right) ||
+                                        unit.segments.slice(0,-1).some(s=>s.trailingGap!==0))return 'wrapped marks '+text+': '+last.trailingGap+'/'+(right-lastRect.right);
+                                      paintAt(1,false);
+                                      if(!near(last.painted,last.width+right-lastRect.right))return 'wrapped paint';
+                                      p.style.width='1000px';p.style.whiteSpace='nowrap';measure();
+                                      const flat=geometry[0].segments[0];
+                                      const end=punctuationRight(timed,node,marks.length);
+                                      if(geometry[0].segments.length!==1 || !near(flat.trailingGap,end))return 'wrapped reflow';
+                                    }
+                                    // A punctuation suffix can start in the next sentence.
+                                    arrange('<span class="sentence">'+word('Alpha',0)+'</span><span class="sentence">?! '+word('Beta',1)+'</span>');
+                                    [a,b]=geometry.map(u=>u.segments[0]);
+                                    if(a.trailingGap<=0 || !near(x(a)+a.width+a.trailingGap,x(b)))return 'sentence';
+                                    arrange('<span class="sentence">'+word('Alpha',0)+'</span><span class="sentence">?! "untimed"</span>');
+                                    const suffix=p.querySelectorAll('.sentence')[1].firstChild;
+                                    const across=punctuationRight(p.querySelector('.timed'),suffix,2);
+                                    if(across<=0 || !near(geometry[0].segments[0].trailingGap,across))return 'sentence prefix';
+                                    // Split the allowed prefix across actual text nodes and sentence separators.
+                                    for(const [parts,allowed] of [
+                                      [['?','!'],2],[['...',' '],3],[[',','"'],1]
+                                    ]){
+                                      arrange('<span class="sentence">'+word('Alpha',0)+'</span>');
+                                      const timed=p.querySelector('.timed'),sentence=timed.parentNode;
+                                      for(const part of parts)sentence.append(document.createTextNode(part));
+                                      measure();
+                                      const r=document.createRange();r.setStartAfter(timed);
+                                      let length=allowed,node=timed.nextSibling;
+                                      while(length>node.length){length-=node.length;node=node.nextSibling;}
+                                      r.setEnd(node,length);
+                                      const edge=Math.max(...[...r.getClientRects()].map(rect=>rect.right));
+                                      const expected=edge-timed.getBoundingClientRect().right;
+                                      if(expected<=0 || !near(geometry[0].segments[0].trailingGap,expected))return 'split prefix '+parts;
+                                    }
+                                    // Match render()'s separate text-node space between sentences.
+                                    arrange('<span class="sentence">'+word('Alpha',0)+',</span> <span class="sentence">'+word('Beta',1)+'</span>');
+                                    [a,b]=geometry.map(u=>u.segments[0]);
+                                    if(p.textContent!=='Alpha, Beta' || a.trailingGap<=0 ||
+                                      !near(x(a)+a.width+a.trailingGap,x(b)))return 'sentence separator';
+                                    // A new paragraph is never part of the previous unit's suffix.
+                                    arrange('<span class="sentence">'+word('Alpha',0)+' </span>');
+                                    const nextParagraph=p.cloneNode(false);
+                                    nextParagraph.innerHTML='<span class="sentence">! '+word('Beta',1)+'</span>';
+                                    nextParagraph.append(p.querySelector('svg.paint').cloneNode(false));
+                                    body.append(nextParagraph);measure();
+                                    if(geometry.length!==2 || geometry[0].segments[0].trailingGap!==0)return 'paragraph boundary';
+                                    // Punctuation in a timed unit keeps its own progress and is never prepainted.
+                                    arrange('<span class="sentence">'+word('Alpha',0)+word(',',1)+' '+word('Beta!',2)+'</span>');
+                                    const [first,comma,last]=geometry.map(u=>u.segments[0]);
+                                    paintAt(1,false);
+                                    if(first.trailingGap!==0 || comma.painted!==0 || last.trailingGap!==0)return 'timed punctuation';
+                                    paintAt(1.5,false);
+                                    if(!near(comma.painted,comma.width/2))return 'timed partial';
+                                    paintAt(2.5,false);
+                                    if(!near(last.painted,last.width/2))return 'included punctuation';
+                                    paintAt(0,true);
+                                    return geometry.every(u=>u.segments.every(s=>s.painted===0));
+                                  } finally {
+                                    body.replaceChildren(...saved);playback=savedPlayback;measure();
+                                  }
+                                })()
+                                """);
+                            Assert(punctuationBackground == "true", "Reader completes allowed punctuation and spaces without crossing untimed text or visual lines, preserves timed punctuation, and handles rewind and reflow: " + punctuationBackground);
+
+                            string continuousFollow = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const saved = followAnchors;
+                                  try {
+                                    followAnchors=buildFollowAnchors([
+                                      {y:150,followStart:0},{y:250,followStart:2},
+                                      {y:275,followStart:2},{y:290,followStart:1},
+                                      {y:300,followStart:null},{y:350,followStart:4}
+                                    ]);
+                                    const offsets=[0,0.5,1,1.5,2,2.5,3,3.5,4]
+                                      .map(t=>followOffset(t,100,1000));
+                                    return followAnchors.length===3 &&
+                                      offsets.every((x,i)=>x===100+25*i) &&
+                                      offsets.every((x,i)=>timeAtOffset(x,100,1000)===i*0.5) &&
+                                      timeAtOffset(126,100,1000)>0.5 &&
+                                      timeAtOffset(0,100,1000)===0 &&
+                                      timeAtOffset(900,100,1000)===4 &&
+                                      timeAtOffset(0,100,80)===null &&
+                                      followOffset(10,100,220)===120 &&
+                                      followOffset(10,100,80)===0;
+                                  } finally {followAnchors=saved;}
+                                })()
+                                """);
+                            Assert(continuousFollow == "true", "Reader forward and inverse trajectories agree, including fine-grained scroll offsets and boundaries");
+                            string followFrames = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const raf=window.requestAnimationFrame,caf=window.cancelAnimationFrame;
+                                  const saved=followAnchors;
+                                  let callback=null;
+                                  try {
+                                    window.requestAnimationFrame=cb=>{callback=cb;return 1;};
+                                    window.cancelAnimationFrame=()=>{callback=null;};
+                                    followAnchors=[{time:0,y:150},{time:2,y:250}];
+                                    update({position:0.5,playing:true,reset:false},true);
+                                    if(!callback || !animation)return false;
+                                    callback(sampleAt+16);
+                                    const a=followTime;
+                                    callback(sampleAt+32);
+                                    const b=followTime;
+                                    callback(sampleAt+500);
+                                    const capped=followTime;
+                                    update({position:0.525,playing:true,reset:false});
+                                    callback(sampleAt+16);
+                                    const monotone=followTime>=capped;
+                                    update({position:0.55,playing:false,reset:false});
+                                    return b>a && Math.abs(capped-0.55)<0.00001 && monotone &&
+                                      !callback && !animation;
+                                  } finally {
+                                    cancelAnimation();
+                                    window.requestAnimationFrame=raf;
+                                    window.cancelAnimationFrame=caf;
+                                    followAnchors=saved;
+                                    update({position:0,playing:false,reset:true},true);
+                                  }
+                                })()
+                                """);
+                            Assert(followFrames == "true", "Reader frame clock advances continuously, is bounded and cancels on pause");
+
+                            string nativeWheel = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const originalScroll=window.scrollTo, originalPreview=preview, originalCancel=cancelAnimation;
+                                  let calls=0;
+                                  try {
+                                    // Synthetic wheel events have no native scroll default action.
+                                    // Verify the application does not intercept them or issue its own commands.
+                                    window.scrollTo=preview=cancelAnimation=()=>{calls++;};
+                                    return [0,1,2].every(deltaMode=>[120,-120].every(deltaY=>{
+                                      const event=new WheelEvent('wheel',{deltaY,deltaMode,bubbles:true,cancelable:true});
+                                      return body.querySelector('.sentence').dispatchEvent(event) &&
+                                        !event.defaultPrevented && calls===0;
+                                    }));
+                                  } finally {
+                                    window.scrollTo=originalScroll;preview=originalPreview;cancelAnimation=originalCancel;
+                                  }
+                                })()
+                                """);
+                            Assert(nativeWheel == "true" && !reader.CoreWebView2.Settings.IsZoomControlEnabled,
+                                "Reader leaves wheel input native without direct scroll or playback commands and disables browser zoom control");
+
+                            string scrollBarNavigation = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const originalPreview=preview, savedAnchors=followAnchors;
+                                  const spacer=document.createElement('div');
+                                  spacer.style.height='3000px';
+                                  let targets=[];
+                                  try {
+                                    body.append(spacer);
+                                    followAnchors=[{y:window.innerHeight/2+200,time:7},
+                                                   {y:window.innerHeight/2+400,time:9}];
+                                    preview=time=>targets.push(time);
+                                    scrollProgrammatically(200);
+                                    window.dispatchEvent(new Event('scroll'));
+                                    if(targets.length!==0)return false;
+                                    window.scrollTo(0,250);
+                                    window.dispatchEvent(new Event('scroll'));
+                                    if(targets.length!==1 || Math.abs(targets[0]-7.5)>0.02)return false;
+                                    window.dispatchEvent(new Event('scroll'));
+                                    if(targets.length!==1)return false;
+                                    window.scrollTo(0,260);
+                                    window.dispatchEvent(new Event('scroll'));
+                                    if(targets.length!==2 || Math.abs(targets[1]-7.6)>0.02)return false;
+                                    const sentence=body.querySelector('.sentence');
+                                    sentence.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,clientY:window.innerHeight/2}));
+                                    if(targets.length!==2)return false;
+
+                                    // Scrollable text without timed anchors must not start a seek.
+                                    followAnchors=[];
+                                    scrollProgrammatically(200);
+                                    window.scrollTo(0,300);
+                                    window.dispatchEvent(new Event('scroll'));
+                                    if(targets.length!==2 || pending!==null || Math.abs(window.scrollY-300)>1)return false;
+
+                                    // Exercise the real preview and follow-frame path, before the
+                                    // browser delivers its queued external scroll event.
+                                    preview=originalPreview;
+                                    followAnchors=[{y:window.innerHeight/2+200,time:7},
+                                                   {y:window.innerHeight/2+400,time:9}];
+                                    update({position:7,playing:true,reset:false},true);
+                                    if(!animation || pending!==null || Math.abs(window.scrollY-200)>1)return false;
+                                    window.scrollTo(0,300);
+                                    followFrame(sampleAt+16);
+                                    if(animation || Math.abs((pending??-1)-8)>0.02 ||
+                                       Math.abs(window.scrollY-300)>1 || playback.position!==7)return false;
+                                    window.dispatchEvent(new Event('scroll'));
+                                    return !animation && Math.abs((pending??-1)-8)<0.02 &&
+                                      Math.abs(window.scrollY-300)<=1;
+                                  } finally {
+                                    preview=originalPreview;
+                                    cancelManual();
+                                    followAnchors=savedAnchors;
+                                    spacer.remove();
+                                    update({position:0,playing:false,reset:true},true);
+                                  }
+                                })()
+                                """);
+                            Assert(scrollBarNavigation == "true", "Reader external scroll previews continuous time and interrupts follow; programmatic scroll, double-click and untimed scroll do not seek");
+
+                            string reconciliation = await reader.CoreWebView2.ExecuteScriptAsync(
+                                """
+                                (() => {
+                                  const savedEpoch=epoch,savedAnchors=followAnchors;
+                                  const spacer=document.createElement('div');
+                                  spacer.style.height='3000px';
+                                  try {
+                                    body.append(spacer);
+                                    followAnchors=[{y:window.innerHeight/2+200,time:1},
+                                                   {y:window.innerHeight/2+400,time:3}];
+                                    receivePlayback({epoch,position:1,playing:false,reset:false});
+                                    pending=2;cancelAnimation();paintAt(2,false);scrollProgrammatically(300);
+                                    if(playback.position!==1)return false;
+                                    receivePlayback({epoch,position:1,playing:false,reset:false});
+                                    if(pending!==2 || Math.abs(window.scrollY-300)>1)return false;
+                                    receivePlayback({epoch:epoch+1,position:1,playing:false,reset:false});
+                                    if(pending!==null || Math.abs(window.scrollY-200)>1 || paintPosition!==1)return false;
+                                    receivePlayback({epoch:epoch-1,position:3,playing:false,reset:false});
+                                    if(playback.position!==1)return false;
+                                    pending=2;paintAt(2,false);scrollProgrammatically(310);
+                                    receivePlayback({epoch:epoch+1,position:2,playing:false,reset:false,committedTarget:2});
+                                    if(pending!==null || Math.abs(window.scrollY-310)>1)return false;
+                                    pending=2.5;paintAt(2.5,false);scrollProgrammatically(350);
+                                    receivePlayback({epoch:epoch+1,position:2,playing:false,reset:false,committedTarget:2});
+                                    return pending===null && Math.abs(window.scrollY-300)<=1 && playback.position===2;
+                                  } finally {
+                                    cancelManual();epoch=savedEpoch;followAnchors=savedAnchors;
+                                    spacer.remove();update({position:0,playing:false,reset:true},true);
+                                  }
+                                })()
+                                """);
+                            Assert(reconciliation == "true", "Reader preview never replaces host clock; reconciliation rejects stale snapshots and restores canceled or superseded offsets");
+
+                            // Keep the synthetic article isolated from MainWindow's playback timer
+                            // until the rendering assertions finish. No real audio is loaded here.
+                            readerWindow.Hide();
+                            nextReader = readerWindow;
+                            var readerButton = (Button)readerOwner.FindName("ScriptButton");
+                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            Assert(readerOwner.ScriptHost.HasWindow && readerOwner.ScriptHost.IsVisible &&
+                                readerWindow.IsVisible && readerButton.ToolTip?.ToString() == "隐藏原文",
+                                "Script host opens the reader and updates the button");
+                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            Assert(readerOwner.ScriptHost.HasWindow && !readerOwner.ScriptHost.IsVisible &&
+                                !readerWindow.IsVisible && readerButton.ToolTip?.ToString() == "显示原文",
+                                "Script host hides the reader without destroying it");
+                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            Assert(readerOwner.ScriptHost.IsVisible && readerWindow.IsVisible,
+                                "Script host reuses the existing reader when shown again");
+                            Assert(!progressTimer.IsEnabled,
+                                "Opening and hiding the reader while idle does not start progress refresh");
+                            if (WaveOut.DeviceCount > 0)
+                            {
+                                string timerAudio = Path.Combine(readerFolder, "sample.wav");
+                                using (var writer = new WaveFileWriter(timerAudio, new WaveFormat(44100, 16, 1)))
+                                {
+                                    byte[] silence = new byte[44100 * 2];
+                                    for (int i = 0; i < 10; i++) writer.Write(silence, 0, silence.Length);
+                                }
+                                try
+                                {
+                                    await readerOwner.Controller.Session.RunActionAsync(() =>
+                                        readerOwner.Controller.Session.LoadTrackAsync(new AudioTrack { FilePath = timerAudio }));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
+                                        "Playing with the visible reader uses 25 ms progress refresh");
+                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(100),
+                                        "Hiding the reader during playback immediately restores 100 ms refresh");
+                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
+                                        "Showing the reader during playback immediately restores 25 ms refresh");
+                                    await readerOwner.Controller.Session.StopAsync();
+                                    Assert(!progressTimer.IsEnabled,
+                                        "Stopping playback with a visible reader stops progress refresh");
+                                }
+                                finally
+                                {
+                                    await readerOwner.Controller.Session.RunActionAsync(readerOwner.Controller.Session.CloseTrackAsync);
+                                }
+                            }
+                            else Console.WriteLine("SKIP progress interval transitions: no waveOut device available.");
+                            // Closing the companion itself also hides it and preserves the instance.
+                            readerWindow.Close();
+                            Assert(readerOwner.ScriptHost.HasWindow && !readerOwner.ScriptHost.IsVisible &&
+                                readerButton.ToolTip?.ToString() == "显示原文",
+                                "Companion close hides it and updates the owner");
+                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                            var readerHandle = new System.Windows.Interop.WindowInteropHelper(readerWindow).Handle;
+                            int readerStyle = GetWindowLong(readerHandle, -16);
+                            Assert((readerStyle & 0x00030000) == 0 && (readerStyle & 0x00040000) != 0,
+                                "Reader disables minimize and maximize while retaining resize border");
+                            bool closedBeforeMinimize = false;
+                            readerWindow.Closed += (_, _) => closedBeforeMinimize = readerOwner.WindowState != WindowState.Minimized;
+                            SendMessage(new System.Windows.Interop.WindowInteropHelper(readerOwner).Handle, 0x0112, new IntPtr(0xf020), IntPtr.Zero);
+                            await readerOwner.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                            Assert(closedBeforeMinimize && readerOwner.WindowState == WindowState.Minimized && !IsWindow(readerHandle) &&
+                                !readerOwner.ScriptHost.HasWindow,
+                                "Native minimize command closes reader before minimizing owner");
+                            readerOwner.WindowState = WindowState.Normal;
+                            await readerOwner.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                            Assert(!readerOwner.ScriptHost.HasWindow && !IsWindow(readerHandle),
+                                "Restoring owner does not reopen closed reader");
+                            var hiddenReader = new ScriptWindow(Path.Combine(readerFolder, "cache"));
+                            try
+                            {
+                                nextReader = hiddenReader;
+                                readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                                bool hiddenClosed = false;
+                                hiddenReader.Closed += (_, _) => hiddenClosed = true;
+                                readerOwner.WindowState = WindowState.Minimized;
+                                await readerOwner.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                                Assert(hiddenClosed && !readerOwner.ScriptHost.HasWindow,
+                                    "Programmatic minimize closes even a hidden reader");
+                                readerOwner.WindowState = WindowState.Normal;
+                            }
+                            finally { hiddenReader.CloseForOwner(); }
+                        }
+                        finally
+                        {
+                            nextReader = null;
+                            // On an assertion failure, dispose through the owner host before
+                            // releasing the standalone fixture.
+                            if (readerOwner.ScriptHost.HasWindow)
+                                readerOwner.WindowState = WindowState.Minimized;
+                            readerOwner.WindowState = WindowState.Normal;
+                            readerWindow.CloseForOwner();
+                            for (int attempt = 0; attempt < 20; attempt++)
+                            {
+                                try { Directory.Delete(readerFolder, true); break; }
+                                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                {
+                                    if (attempt == 19) Console.WriteLine("Temporary WebView2 cache still in use: " + readerFolder);
+                                    else await Task.Delay(250);
+                                }
+                            }
+                        }
+                    }
+                    }
+                    finally
+                    {
+                        if (readerOwner.IsVisible)
+                        {
+                            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            readerOwner.Closed += (_, _) => closed.TrySetResult();
+                            readerOwner.Close();
+                            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        }
+                    }
+                }
+
+                try
+                {
+                    if (!benchmarkProgress && !benchmarkReader)
+                    {
+                        await RunScenarioAsync("playback command gate", CheckPlaybackGateAsync);
+                        await RunScenarioAsync("WebView2 reader", CheckReaderAsync);
+                        // A failed scenario may only be followed by a new fixture after
+                        // its window has closed. Do not run the shared sequence if cleanup failed.
+                        if (app.Windows.Count != 0)
+                            throw new InvalidOperationException("Independent UI scenario left a window open.");
+                        Console.WriteLine("RUN UI scenario: main window and playback");
+                    }
+                    var settingsStore = new SettingsStore(Path.Combine(audioFolder, "UiPlayer-" + Guid.NewGuid().ToString("N") + ".settings.json"));
+                    window = new MainWindow(settingsStore, scriptWindowFactory: () => throw new InvalidOperationException("Missing test reader fixture"));
+                    app.MainWindow = window;
+                    Assert(File.Exists(settingsStore.FilePath), "First launch initializes settings file");
+                    Rect workArea = SystemParameters.WorkArea;
+                    double expectedLeft = Math.Round(workArea.Left + (workArea.Width - window.Width) / 2);
+                    double expectedTop = Math.Round(workArea.Top + (workArea.Height - window.Height) / 2);
+                    Assert(Math.Abs(window.Left - expectedLeft) < 0.01 && Math.Abs(window.Top - expectedTop) < 0.01, "Window starts centered with rounded coordinates");
+                    window.ShowInTaskbar = false; window.ShowActivated = false;
+                    if (!benchmarkProgress && !benchmarkReader) { window.Left = -20000; window.Top = -20000; }
+                    window.Show();
+                    if (window.Controller.Session.ActiveOperation is Task startupAction) await startupAction;
+                    if (benchmarkProgress || benchmarkReader)
+                    {
+                        if (benchmarkReader) await MeasureReaderAsync(window, audioFolder);
+                        else await MeasureProgressTimerAsync(window, audioFolder);
+                        var benchmarkClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        window.Closed += (_, _) => benchmarkClosed.TrySetResult();
+                        window.Close();
+                        await benchmarkClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                        return;
+                    }
+                    var progressTimer = Field<DispatcherTimer>(window, "timer")!;
+                    int idleTicks = 0;
+                    EventHandler countIdleTick = (_, _) => idleTicks++;
+                    progressTimer.Tick += countIdleTick;
+                    try
+                    {
+                        await Task.Delay(350);
+                        Assert(!progressTimer.IsEnabled && idleTicks == 0,
+                            "Idle window does not schedule periodic progress refresh");
+                    }
+                    finally { progressTimer.Tick -= countIdleTick; }
                     // The native window rounds its dimensions to whole physical pixels.
                     double expectedWidth = Math.Clamp(Math.Round(SystemParameters.WorkArea.Width * 0.5), window.MinWidth, window.MaxWidth);
                     double expectedHeight = Math.Clamp(Math.Round(SystemParameters.WorkArea.Height * 0.6), window.MinHeight, window.MaxHeight);
@@ -1047,10 +1749,16 @@ internal static class UiChecks
                     closingWindow.Closed += (_, _) => closeCompleted.TrySetResult();
                     closingWindow.Close();
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    Assert(!closeCompleted.Task.IsCompleted,
-                        "Closing waits for an older pending selection check");
-                    pendingSelection.TrySetResult();
-                    await closeCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    try
+                    {
+                        Assert(!closeCompleted.Task.IsCompleted,
+                            "Closing waits for an older pending selection check");
+                    }
+                    finally
+                    {
+                        pendingSelection.TrySetResult();
+                        await closeCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
                     Assert(!closingWindow.IsVisible,
                         "Closing completes after all selection checks finish");
 
@@ -1193,658 +1901,6 @@ internal static class UiChecks
                     await window.Controller.Session.CommitPreviewAsync();
                     Assert(!window.Controller.Session.PreviewTimerEnabled,
                         "Commit without a pending script target is a no-op");
-                    // Real WebView2 integration runs independently of audio hardware.
-                    string? runtimeVersion = null;
-                    try { runtimeVersion = Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-                    catch (Microsoft.Web.WebView2.Core.WebView2RuntimeNotFoundException) { }
-                    if (string.IsNullOrWhiteSpace(runtimeVersion))
-                        Console.WriteLine("SKIP UI script reader integration: WebView2 Runtime unavailable.");
-                    else
-                    {
-                        string readerFolder = Path.Combine(Path.GetTempPath(), "script-reader-" + Guid.NewGuid().ToString("N"));
-                        Directory.CreateDirectory(readerFolder);
-                        var readerWindow = new ScriptWindow(Path.Combine(readerFolder, "cache"))
-                            { Owner = window, Height = 400, ShowActivated = false, Left = -10000, Top = -10000 };
-                        try
-                        {
-                            File.WriteAllText(Path.Combine(readerFolder, "arbitrary.script.json"),
-                                """{"filetype":"script","title":"Reader test","paragraphs":[[{"text":"Hello, world.","timed_units":[["Hello",1,3],["world",0,2]]}]]}""");
-                            readerWindow.SetAudio(Path.Combine(readerFolder, "sample.wav"));
-                            readerWindow.Show();
-                            // A cold WebView2 profile on a hosted Windows runner can take
-                            // longer than a local startup. Keep a finite deadline and
-                            // fail immediately when the reader reports an actual error.
-                            var deadline = DateTime.UtcNow.AddSeconds(60);
-                            while (!readerWindow.ReaderReady && readerWindow.ReaderFailure is null && DateTime.UtcNow < deadline)
-                                await Task.Delay(100);
-                            Assert(readerWindow.ReaderReady, readerWindow.ReaderReady
-                                ? "Embedded WebView2 reader completes ready handshake"
-                                : "Embedded WebView2 reader failed: " + (readerWindow.ReaderFailure ?? "no ready message within 60 seconds"));
-                            var reader = (Microsoft.Web.WebView2.Wpf.WebView2)readerWindow.FindName("Reader");
-                            string renderedScriptText = "";
-                            deadline = DateTime.UtcNow.AddSeconds(25);
-                            while (DateTime.UtcNow < deadline)
-                            {
-                                renderedScriptText = await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text').textContent");
-                                if (renderedScriptText.Contains("Hello, world.")) break;
-                                await Task.Delay(100);
-                            }
-                            Assert(renderedScriptText == "\"Hello, world.\"", "Embedded WebView2 reader renders Script JSON once without duplicate text");
-                            string defaultFont = await reader.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.documentElement).fontFamily==='Newsreader, Georgia, serif'");
-                            Assert(defaultFont == "true", "Reader default font is Newsreader with Georgia and generic serif fallback only");
-                            await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text p').style.width='160px'");
-                            readerWindow.SetAppearance(new ScriptAppearance
-                                { Font = "Source Serif 4", FontSize = 40, LineHeight = 1.65, ParagraphAfter = 0, FirstLineIndent = 5 });
-                            string newAppearance = "";
-                            deadline = DateTime.UtcNow.AddSeconds(10);
-                            while (DateTime.UtcNow < deadline)
-                            {
-                                newAppearance = await reader.CoreWebView2.ExecuteScriptAsync(
-                                    """
-                                    (() => {
-                                      const root=document.documentElement, p=document.querySelector('#text p');
-                                      const base=p.querySelector('svg.paint').getBoundingClientRect();
-                                      const spans=[...p.querySelectorAll('.timed')].sort((a,b)=>Number(a.dataset.start)-Number(b.dataset.start));
-                                      const near=(a,b)=>Math.abs(a-b)<0.5;
-                                      const centers=[];
-                                      const validGeometry=geometry.length===spans.length && geometry.every((u,i)=>{
-                                        const range=document.createRange();range.selectNodeContents(spans[i]);
-                                        const rects=[...range.getClientRects()].filter(r=>r.width>0.25&&r.height>0.25)
-                                          .sort((a,b)=>a.top-b.top||a.left-b.left);
-                                        centers.push(...rects.map(r=>r.top+window.scrollY+r.height/2));
-                                        return rects.length>0 && rects.length===u.segments.length && u.total>0 &&
-                                          u.segments.every((s,j)=>near(s.width,rects[j].width) &&
-                                            near(s.element.x.baseVal.value,rects[j].left-base.left) &&
-                                            near(s.element.y.baseVal.value,rects[j].top-base.top-1) &&
-                                            near(s.element.height.baseVal.value,rects[j].height+2));
-                                      });
-                                      const actual={fontFamily:getComputedStyle(root).fontFamily,
-                                        fontSize:root.style.fontSize,lineHeight:root.style.lineHeight,
-                                        paragraphAfter:getComputedStyle(p).marginBottom,indent:getComputedStyle(p).textIndent,
-                                        measureFrame,units:geometry.length,anchors:followAnchors.length,
-                                        wrapped:centers.some(y=>Math.abs(y-centers[0])>2),
-                                        validGeometry,validAnchors:followAnchors.every(a=>centers.some(y=>near(y,a.y)))};
-                                      return (actual.fontFamily==='"Source Serif 4", Georgia, serif' &&
-                                        actual.fontSize==='40px' && actual.lineHeight==='1.65' &&
-                                        actual.paragraphAfter==='0px' && actual.indent==='200px' &&
-                                        actual.measureFrame===0 && actual.units===2 && actual.anchors>0 &&
-                                        actual.wrapped && actual.validGeometry && actual.validAnchors) || actual;
-                                    })()
-                                    """);
-                                if (newAppearance == "true") break;
-                                await Task.Delay(50);
-                            }
-                            Assert(newAppearance == "true", "Reader applies custom subtitle font and numeric values and recomputes geometry and anchors: " + newAppearance);
-                            await reader.CoreWebView2.ExecuteScriptAsync("document.querySelector('#text p').style.removeProperty('width')");
-                            readerWindow.SetAppearance(new ScriptAppearance());
-                            deadline = DateTime.UtcNow.AddSeconds(10);
-                            string restoredAppearance = "";
-                            while (DateTime.UtcNow < deadline)
-                            {
-                                restoredAppearance = await reader.CoreWebView2.ExecuteScriptAsync(
-                                    """
-                                    (() => {
-                                      const root=document.documentElement, p=document.querySelector('#text p');
-                                      const actual={fontFamily:getComputedStyle(root).fontFamily,
-                                        fontSize:root.style.fontSize,lineHeight:root.style.lineHeight,
-                                        paragraphAfter:getComputedStyle(p).marginBottom,indent:getComputedStyle(p).textIndent,
-                                        measureFrame,units:geometry.length};
-                                      return (actual.fontFamily==='Newsreader, Georgia, serif' &&
-                                        actual.fontSize==='17px' && actual.lineHeight==='1.6' &&
-                                        actual.paragraphAfter==='16px' && actual.indent==='34px' &&
-                                        actual.measureFrame===0 && actual.units===2) || actual;
-                                    })()
-                                    """);
-                                if (restoredAppearance == "true") break;
-                                await Task.Delay(50);
-                            }
-                            Assert(restoredAppearance == "true", "Reader reapplies default appearance before playback regression checks: " + restoredAppearance);
-                            string measured = await reader.CoreWebView2.ExecuteScriptAsync(
-                                "measure(); update({position:1.5,playing:false,reset:false},true); geometry.length===2 && geometry[0].last===0.75 && geometry[1].last===0.25");
-                            Assert(measured == "true", "Reader paints overlapping out-of-order intervals");
-                            string backgroundPaint = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const p=body.querySelector('p'), layer=p.querySelector('svg.paint'), timed=p.querySelector('.timed');
-                                  return p.textContent==='Hello, world.' && !p.querySelector('clipPath') &&
-                                    getComputedStyle(p).isolation==='isolate' && getComputedStyle(layer).zIndex==='-1' &&
-                                    getComputedStyle(layer).pointerEvents==='none' &&
-                                    getComputedStyle(timed).color===getComputedStyle(p).color &&
-                                    getComputedStyle(layer.querySelector('rect')).fill==='rgb(246, 237, 194)' &&
-                                    getComputedStyle(layer.querySelector('rect')).shapeRendering.toLowerCase()==='crispedges' &&
-                                    geometry.every(u=>u.segments.every(s=>Math.abs(s.element.width.baseVal.value-s.painted)<0.01));
-                                })()
-                                """);
-                            Assert(backgroundPaint == "true", "Reader paints background rectangles beneath a single unchanged text layer");
-                            string scriptPunctuation = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const p=body.querySelector('p'), savedPlayback=playback;
-                                  const spans=[...p.querySelectorAll('.timed')];
-                                  const near=(a,b)=>Math.abs(a-b)<0.02;
-                                  const x=s=>s.element.x.baseVal.value;
-                                  const range=document.createRange();
-                                  try {
-                                    if(spans.length!==2 || spans[0].textContent!=='Hello' || spans[1].textContent!=='world' ||
-                                      geometry.length!==2 || geometry.some(u=>u.segments.length!==1))return 'layout';
-                                    const [world,hello]=geometry.map(u=>u.segments[0]);
-                                    range.setStart(spans[1].nextSibling,0);range.setEnd(spans[1].nextSibling,1);
-                                    const period=range.getBoundingClientRect().right-spans[1].getBoundingClientRect().right;
-                                    if(period<=0 || !near(world.trailingGap,period) || hello.trailingGap<=0 ||
-                                      !near(x(hello)+hello.width+hello.trailingGap,x(world)))return 'geometry';
-                                    paintAt(1.5,false);
-                                    if(!near(world.painted,world.width*0.75) || !near(hello.painted,hello.width*0.25))return 'partial';
-                                    paintAt(2,false);
-                                    if(!near(world.painted,world.width+period) || !near(hello.painted,hello.width/2))return 'period';
-                                    paintAt(3,false);
-                                    if(!near(hello.painted,hello.width+hello.trailingGap) ||
-                                      !near(world.painted,world.width+period))return 'comma';
-                                    return true;
-                                  } finally {
-                                    playback=savedPlayback;measure();
-                                  }
-                                })()
-                                """);
-                            Assert(scriptPunctuation == "true", "Loaded Script JSON paints punctuation on document-order units despite overlapping out-of-order timestamps: " + scriptPunctuation);
-                            string rewind = await reader.CoreWebView2.ExecuteScriptAsync(
-                                "update({position:2.5,playing:false,reset:false},true); update({position:0.5,playing:false,reset:false},true); geometry[0].last===0.25 && geometry[1].segments.every(s=>s.painted===0)");
-                            Assert(rewind == "true", "Reader rewinds previously painted intervals");
-                            string cleared = await reader.CoreWebView2.ExecuteScriptAsync(
-                                "update({position:0,playing:false,reset:true},true); geometry.every(u=>u.segments.every(s=>s.painted===0))");
-                            Assert(cleared == "true", "Reader reset clears painted intervals");
-
-                            string joinedBackground = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const saved=[...body.childNodes], savedPlayback=playback;
-                                  const p=document.createElement('p'), wrap=document.createElement('p');
-                                  const word=(text,start)=>'<span class="timed" data-start="'+start+'" data-end="'+(start+1)+'">'+text+'</span>';
-                                  const sentence=text=>'<span class="sentence">'+text+'</span>';
-                                  p.style.cssText='width:1000px;white-space:nowrap;text-indent:0';
-                                  wrap.style.cssText='width:4em;text-indent:0';
-                                  p.innerHTML=sentence(word('Alpha',0)+' '+word('beta',1))+' '+
-                                    sentence(word('gamma',2)+' untimed '+word('delta',3)+', '+word('epsilon',4));
-                                  wrap.innerHTML=sentence(word('Alpha',5)+' '+word('Beta',6));
-                                  const layer=()=>{const svg=document.createElementNS(ns,'svg');svg.setAttribute('class','paint');return svg;};
-                                  p.append(layer());wrap.append(layer());
-                                  const near=(a,b)=>Math.abs(a-b)<0.02;
-                                  try {
-                                    body.replaceChildren(p,wrap);measure();
-                                    if(geometry.length!==7 || geometry.some(u=>u.segments.length!==1))return false;
-                                    const [a,b,c,d,e,f,g]=geometry.map(u=>u.segments[0]);
-                                    const x=s=>s.element.x.baseVal.value;
-                                    if(a.trailingGap<=0 || b.trailingGap<=0 ||
-                                      !near(x(a)+a.width+a.trailingGap,x(b)) ||
-                                      !near(x(b)+b.width+b.trailingGap,x(c)) ||
-                                      d.trailingGap<=0 || !near(x(d)+d.width+d.trailingGap,x(e)) ||
-                                      [c,e,f,g].some(s=>s.trailingGap!==0) ||
-                                      near(f.element.y.baseVal.value,g.element.y.baseVal.value))return false;
-                                    paintAt(0.5,false);
-                                    if(!near(a.painted,a.width/2) || b.painted!==0)return false;
-                                    paintAt(1,false);
-                                    if(!near(a.painted,a.width+a.trailingGap) || b.painted!==0)return false;
-                                    paintAt(2.5,false);
-                                    if(!near(b.painted,b.width+b.trailingGap) || !near(c.painted,c.width/2))return false;
-                                    paintAt(7,false);
-                                    if(body.querySelectorAll('svg.paint rect').length!==7 ||
-                                      !near(c.painted,c.width) || !near(d.painted,d.width+d.trailingGap) ||
-                                      !near(f.painted,f.width))return false;
-                                    paintAt(0.5,false);
-                                    if(!near(a.painted,a.width/2) || geometry.slice(1).some(u=>u.segments.some(s=>s.painted!==0)))return false;
-                                    // Reflow the same words onto one line and recompute the bridge.
-                                    wrap.style.width='1000px';measure();
-                                    const [left,right]=geometry.slice(5).map(u=>u.segments[0]);
-                                    if(left.trailingGap<=0 || !near(x(left)+left.width+left.trailingGap,x(right)))return false;
-                                    // A single long timed unit wraps; only its last segment joins the next word.
-                                    wrap.style.cssText='font-family:monospace;width:8ch;text-indent:0';
-                                    wrap.innerHTML=sentence(word('ABCDEFGHIJK',5)+' '+word('xy',6));
-                                    wrap.append(layer());measure();
-                                    const unit=geometry[5], next=geometry[6].segments[0];
-                                    if(unit.segments.length!==2 || geometry[6].segments.length!==1)return false;
-                                    const [first,last]=unit.segments;
-                                    if(first.trailingGap!==0 || last.trailingGap<=0 ||
-                                      near(first.element.y.baseVal.value,last.element.y.baseVal.value) ||
-                                      !near(last.element.y.baseVal.value,next.element.y.baseVal.value) ||
-                                      !near(x(last)+last.width+last.trailingGap,x(next)))return false;
-                                    paintAt(5+first.width/(2*unit.total),false);
-                                    if(!near(first.painted,first.width/2) || last.painted!==0)return false;
-                                    paintAt(5+(first.width+last.width/2)/unit.total,false);
-                                    if(!near(first.painted,first.width) || !near(last.painted,last.width/2))return false;
-                                    paintAt(6,false);
-                                    if(!near(first.painted,first.width) || !near(last.painted,last.width+last.trailingGap) ||
-                                      next.painted!==0 || body.querySelectorAll('svg.paint rect').length!==8)return false;
-                                    paintAt(5.5,false);
-                                    if(!near(first.painted,unit.total/2) || last.painted!==0 || next.painted!==0)return false;
-                                    paintAt(7,false);paintAt(0,true);
-                                    return geometry.every(u=>u.segments.every(s=>s.painted===0));
-                                  } finally {
-                                    body.replaceChildren(...saved);playback=savedPlayback;measure();
-                                  }
-                                })()
-                                """);
-                            Assert(joinedBackground == "true", "Reader joins allowed same-line gaps, preserves word timing across wraps, leaves untimed text unpainted, and recomputes after reflow");
-
-                            string punctuationBackground = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const saved=[...body.childNodes],savedPlayback=playback;
-                                  const p=document.createElement('p');
-                                  const word=(text,start)=>'<span class="timed" data-start="'+start+'" data-end="'+(start+1)+'">'+text+'</span>';
-                                  const near=(a,b)=>Math.abs(a-b)<0.02;
-                                  const x=s=>s.element.x.baseVal.value;
-                                  function arrange(content,width='1000px',nowrap=true){
-                                    p.style.cssText='font-family:monospace;text-indent:0;width:'+width+';white-space:'+(nowrap?'nowrap':'normal');
-                                    p.innerHTML=content;
-                                    const svg=document.createElementNS(ns,'svg');svg.setAttribute('class','paint');p.append(svg);
-                                    body.replaceChildren(p);measure();paintAt(0,true);
-                                  }
-                                  function punctuationRight(span,node,length){
-                                    const range=document.createRange();
-                                    range.setStart(node,0);range.setEnd(node,length);
-                                    return Math.max(...[...range.getClientRects()].map(r=>r.right))-span.getBoundingClientRect().right;
-                                  }
-                                  try {
-                                    for(const marks of [',','.',';',':','?','!','…','...','?!','!!']){
-                                      arrange('<span class="sentence">'+word('Alpha',0)+marks+' '+word('Beta',1)+'</span>');
-                                      const [a,b]=geometry.map(u=>u.segments[0]);
-                                      if(a.trailingGap<=0 || !near(x(a)+a.width+a.trailingGap,x(b)) ||
-                                         b.trailingGap!==0 || p.querySelectorAll('svg rect').length!==2)return 'bridge '+marks;
-                                      paintAt(0.99,false);
-                                      if(!near(a.painted,a.width*0.99) || b.painted!==0)return 'partial '+marks;
-                                      paintAt(1,false);
-                                      if(!near(a.painted,a.width+a.trailingGap) || b.painted!==0)return 'complete '+marks;
-                                      paintAt(0.5,false);
-                                      if(!near(a.painted,a.width/2) || b.painted!==0)return 'rewind '+marks;
-                                    }
-                                    for(const [suffix,count,next] of [
-                                      ['...',3,false],['?! ',2,false],[',"',1,true],
-                                      [', untimed ',1,true],['— ',0,true],[' (',0,true],['"!',0,false]
-                                    ]){
-                                      arrange('<span class="sentence">'+word('Alpha',0)+suffix+(next?word('Beta',1):'')+'</span>');
-                                      const span=p.querySelector('.timed'),a=geometry[0].segments[0];
-                                      const expected=count?punctuationRight(span,span.nextSibling,count):0;
-                                      if((count && expected<=0) || !near(a.trailingGap,expected))return 'prefix '+suffix;
-                                      paintAt(1,false);
-                                      if(!near(a.painted,a.width+expected))return 'prefix paint '+suffix;
-                                    }
-                                    // A line-ending comma is measured without crossing to the next line.
-                                    arrange('<span class="sentence">'+word('Alpha',0)+', '+word('Beta',1)+'</span>','8ch',false);
-                                    let [a,b]=geometry.map(u=>u.segments[0]);
-                                    const span=p.querySelector('.timed');
-                                    const expected=punctuationRight(span,span.nextSibling,1);
-                                    if(expected<=0 || !near(a.trailingGap,expected) ||
-                                      near(a.element.y.baseVal.value,b.element.y.baseVal.value))return 'line end';
-                                    p.style.width='1000px';measure();
-                                    [a,b]=geometry.map(u=>u.segments[0]);
-                                    if(!near(x(a)+a.width+a.trailingGap,x(b)))return 'reflow';
-                                    // Preserve explicit line breaks for deterministic punctuation layouts;
-                                    // the long timed word still wraps naturally at a narrow width.
-                                    for(const [text,marks,width,expectedCount] of [
-                                      ['Alpha','?\n!...','1000px',1],
-                                      ['Alpha','\n?!...','1000px',0],
-                                      ['Alpha','? \n!...','1000px',1],
-                                      ['ABCDEFGHIJK','?!','8ch',2]
-                                    ]){
-                                      arrange('<span class="sentence">'+word(text,0)+marks+'</span>',width,false);
-                                      p.style.whiteSpace='pre-line';measure();
-                                      const unit=geometry[0],last=unit.segments.at(-1),timed=p.querySelector('.timed');
-                                      const r=document.createRange();r.selectNodeContents(timed);
-                                      const lastRect=[...r.getClientRects()].at(-1);
-                                      const node=timed.nextSibling;
-                                      let right=lastRect.right,count=0,offLine=0;
-                                      for(let i=0;i<marks.length;i++){
-                                        if(/\s/u.test(marks[i]))continue;
-                                        r.setStart(node,i);r.setEnd(node,i+1);
-                                        const rect=r.getBoundingClientRect();
-                                        if(rect.width<=0)continue;
-                                        if(Math.abs(rect.top-lastRect.top)<2){
-                                          count++;right=Math.max(right,rect.right);
-                                        }else offLine++;
-                                      }
-                                      if(count!==expectedCount || count+offLine!==marks.replace(/\s/gu,'').length ||
-                                        (marks.includes('\n')?offLine===0:unit.segments.length<2))return 'wrap fixture '+text+': '+count+'/'+offLine;
-                                      if(!near(last.trailingGap,right-lastRect.right) ||
-                                        unit.segments.slice(0,-1).some(s=>s.trailingGap!==0))return 'wrapped marks '+text+': '+last.trailingGap+'/'+(right-lastRect.right);
-                                      paintAt(1,false);
-                                      if(!near(last.painted,last.width+right-lastRect.right))return 'wrapped paint';
-                                      p.style.width='1000px';p.style.whiteSpace='nowrap';measure();
-                                      const flat=geometry[0].segments[0];
-                                      const end=punctuationRight(timed,node,marks.length);
-                                      if(geometry[0].segments.length!==1 || !near(flat.trailingGap,end))return 'wrapped reflow';
-                                    }
-                                    // A punctuation suffix can start in the next sentence.
-                                    arrange('<span class="sentence">'+word('Alpha',0)+'</span><span class="sentence">?! '+word('Beta',1)+'</span>');
-                                    [a,b]=geometry.map(u=>u.segments[0]);
-                                    if(a.trailingGap<=0 || !near(x(a)+a.width+a.trailingGap,x(b)))return 'sentence';
-                                    arrange('<span class="sentence">'+word('Alpha',0)+'</span><span class="sentence">?! "untimed"</span>');
-                                    const suffix=p.querySelectorAll('.sentence')[1].firstChild;
-                                    const across=punctuationRight(p.querySelector('.timed'),suffix,2);
-                                    if(across<=0 || !near(geometry[0].segments[0].trailingGap,across))return 'sentence prefix';
-                                    // Split the allowed prefix across actual text nodes and sentence separators.
-                                    for(const [parts,allowed] of [
-                                      [['?','!'],2],[['...',' '],3],[[',','"'],1]
-                                    ]){
-                                      arrange('<span class="sentence">'+word('Alpha',0)+'</span>');
-                                      const timed=p.querySelector('.timed'),sentence=timed.parentNode;
-                                      for(const part of parts)sentence.append(document.createTextNode(part));
-                                      measure();
-                                      const r=document.createRange();r.setStartAfter(timed);
-                                      let length=allowed,node=timed.nextSibling;
-                                      while(length>node.length){length-=node.length;node=node.nextSibling;}
-                                      r.setEnd(node,length);
-                                      const edge=Math.max(...[...r.getClientRects()].map(rect=>rect.right));
-                                      const expected=edge-timed.getBoundingClientRect().right;
-                                      if(expected<=0 || !near(geometry[0].segments[0].trailingGap,expected))return 'split prefix '+parts;
-                                    }
-                                    // Match render()'s separate text-node space between sentences.
-                                    arrange('<span class="sentence">'+word('Alpha',0)+',</span> <span class="sentence">'+word('Beta',1)+'</span>');
-                                    [a,b]=geometry.map(u=>u.segments[0]);
-                                    if(p.textContent!=='Alpha, Beta' || a.trailingGap<=0 ||
-                                      !near(x(a)+a.width+a.trailingGap,x(b)))return 'sentence separator';
-                                    // A new paragraph is never part of the previous unit's suffix.
-                                    arrange('<span class="sentence">'+word('Alpha',0)+' </span>');
-                                    const nextParagraph=p.cloneNode(false);
-                                    nextParagraph.innerHTML='<span class="sentence">! '+word('Beta',1)+'</span>';
-                                    nextParagraph.append(p.querySelector('svg.paint').cloneNode(false));
-                                    body.append(nextParagraph);measure();
-                                    if(geometry.length!==2 || geometry[0].segments[0].trailingGap!==0)return 'paragraph boundary';
-                                    // Punctuation in a timed unit keeps its own progress and is never prepainted.
-                                    arrange('<span class="sentence">'+word('Alpha',0)+word(',',1)+' '+word('Beta!',2)+'</span>');
-                                    const [first,comma,last]=geometry.map(u=>u.segments[0]);
-                                    paintAt(1,false);
-                                    if(first.trailingGap!==0 || comma.painted!==0 || last.trailingGap!==0)return 'timed punctuation';
-                                    paintAt(1.5,false);
-                                    if(!near(comma.painted,comma.width/2))return 'timed partial';
-                                    paintAt(2.5,false);
-                                    if(!near(last.painted,last.width/2))return 'included punctuation';
-                                    paintAt(0,true);
-                                    return geometry.every(u=>u.segments.every(s=>s.painted===0));
-                                  } finally {
-                                    body.replaceChildren(...saved);playback=savedPlayback;measure();
-                                  }
-                                })()
-                                """);
-                            Assert(punctuationBackground == "true", "Reader completes allowed punctuation and spaces without crossing untimed text or visual lines, preserves timed punctuation, and handles rewind and reflow: " + punctuationBackground);
-
-                            string continuousFollow = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const saved = followAnchors;
-                                  try {
-                                    followAnchors=buildFollowAnchors([
-                                      {y:150,followStart:0},{y:250,followStart:2},
-                                      {y:275,followStart:2},{y:290,followStart:1},
-                                      {y:300,followStart:null},{y:350,followStart:4}
-                                    ]);
-                                    const offsets=[0,0.5,1,1.5,2,2.5,3,3.5,4]
-                                      .map(t=>followOffset(t,100,1000));
-                                    return followAnchors.length===3 &&
-                                      offsets.every((x,i)=>x===100+25*i) &&
-                                      offsets.every((x,i)=>timeAtOffset(x,100,1000)===i*0.5) &&
-                                      timeAtOffset(126,100,1000)>0.5 &&
-                                      timeAtOffset(0,100,1000)===0 &&
-                                      timeAtOffset(900,100,1000)===4 &&
-                                      timeAtOffset(0,100,80)===null &&
-                                      followOffset(10,100,220)===120 &&
-                                      followOffset(10,100,80)===0;
-                                  } finally {followAnchors=saved;}
-                                })()
-                                """);
-                            Assert(continuousFollow == "true", "Reader forward and inverse trajectories agree, including fine-grained scroll offsets and boundaries");
-                            string followFrames = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const raf=window.requestAnimationFrame,caf=window.cancelAnimationFrame;
-                                  const saved=followAnchors;
-                                  let callback=null;
-                                  try {
-                                    window.requestAnimationFrame=cb=>{callback=cb;return 1;};
-                                    window.cancelAnimationFrame=()=>{callback=null;};
-                                    followAnchors=[{time:0,y:150},{time:2,y:250}];
-                                    update({position:0.5,playing:true,reset:false},true);
-                                    if(!callback || !animation)return false;
-                                    callback(sampleAt+16);
-                                    const a=followTime;
-                                    callback(sampleAt+32);
-                                    const b=followTime;
-                                    callback(sampleAt+500);
-                                    const capped=followTime;
-                                    update({position:0.525,playing:true,reset:false});
-                                    callback(sampleAt+16);
-                                    const monotone=followTime>=capped;
-                                    update({position:0.55,playing:false,reset:false});
-                                    return b>a && Math.abs(capped-0.55)<0.00001 && monotone &&
-                                      !callback && !animation;
-                                  } finally {
-                                    cancelAnimation();
-                                    window.requestAnimationFrame=raf;
-                                    window.cancelAnimationFrame=caf;
-                                    followAnchors=saved;
-                                    update({position:0,playing:false,reset:true},true);
-                                  }
-                                })()
-                                """);
-                            Assert(followFrames == "true", "Reader frame clock advances continuously, is bounded and cancels on pause");
-
-                            string nativeWheel = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const originalScroll=window.scrollTo, originalPreview=preview, originalCancel=cancelAnimation;
-                                  let calls=0;
-                                  try {
-                                    // Synthetic wheel events have no native scroll default action.
-                                    // Verify the application does not intercept them or issue its own commands.
-                                    window.scrollTo=preview=cancelAnimation=()=>{calls++;};
-                                    return [0,1,2].every(deltaMode=>[120,-120].every(deltaY=>{
-                                      const event=new WheelEvent('wheel',{deltaY,deltaMode,bubbles:true,cancelable:true});
-                                      return body.querySelector('.sentence').dispatchEvent(event) &&
-                                        !event.defaultPrevented && calls===0;
-                                    }));
-                                  } finally {
-                                    window.scrollTo=originalScroll;preview=originalPreview;cancelAnimation=originalCancel;
-                                  }
-                                })()
-                                """);
-                            Assert(nativeWheel == "true" && !reader.CoreWebView2.Settings.IsZoomControlEnabled,
-                                "Reader leaves wheel input native without direct scroll or playback commands and disables browser zoom control");
-
-                            string scrollBarNavigation = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const originalPreview=preview, savedAnchors=followAnchors;
-                                  const spacer=document.createElement('div');
-                                  spacer.style.height='3000px';
-                                  let targets=[];
-                                  try {
-                                    body.append(spacer);
-                                    followAnchors=[{y:window.innerHeight/2+200,time:7},
-                                                   {y:window.innerHeight/2+400,time:9}];
-                                    preview=time=>targets.push(time);
-                                    scrollProgrammatically(200);
-                                    window.dispatchEvent(new Event('scroll'));
-                                    if(targets.length!==0)return false;
-                                    window.scrollTo(0,250);
-                                    window.dispatchEvent(new Event('scroll'));
-                                    if(targets.length!==1 || Math.abs(targets[0]-7.5)>0.02)return false;
-                                    window.dispatchEvent(new Event('scroll'));
-                                    if(targets.length!==1)return false;
-                                    window.scrollTo(0,260);
-                                    window.dispatchEvent(new Event('scroll'));
-                                    if(targets.length!==2 || Math.abs(targets[1]-7.6)>0.02)return false;
-                                    const sentence=body.querySelector('.sentence');
-                                    sentence.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,clientY:window.innerHeight/2}));
-                                    if(targets.length!==2)return false;
-
-                                    // Scrollable text without timed anchors must not start a seek.
-                                    followAnchors=[];
-                                    scrollProgrammatically(200);
-                                    window.scrollTo(0,300);
-                                    window.dispatchEvent(new Event('scroll'));
-                                    if(targets.length!==2 || pending!==null || Math.abs(window.scrollY-300)>1)return false;
-
-                                    // Exercise the real preview and follow-frame path, before the
-                                    // browser delivers its queued external scroll event.
-                                    preview=originalPreview;
-                                    followAnchors=[{y:window.innerHeight/2+200,time:7},
-                                                   {y:window.innerHeight/2+400,time:9}];
-                                    update({position:7,playing:true,reset:false},true);
-                                    if(!animation || pending!==null || Math.abs(window.scrollY-200)>1)return false;
-                                    window.scrollTo(0,300);
-                                    followFrame(sampleAt+16);
-                                    if(animation || Math.abs((pending??-1)-8)>0.02 ||
-                                       Math.abs(window.scrollY-300)>1 || playback.position!==7)return false;
-                                    window.dispatchEvent(new Event('scroll'));
-                                    return !animation && Math.abs((pending??-1)-8)<0.02 &&
-                                      Math.abs(window.scrollY-300)<=1;
-                                  } finally {
-                                    preview=originalPreview;
-                                    cancelManual();
-                                    followAnchors=savedAnchors;
-                                    spacer.remove();
-                                    update({position:0,playing:false,reset:true},true);
-                                  }
-                                })()
-                                """);
-                            Assert(scrollBarNavigation == "true", "Reader external scroll previews continuous time and interrupts follow; programmatic scroll, double-click and untimed scroll do not seek");
-
-                            string reconciliation = await reader.CoreWebView2.ExecuteScriptAsync(
-                                """
-                                (() => {
-                                  const savedEpoch=epoch,savedAnchors=followAnchors;
-                                  const spacer=document.createElement('div');
-                                  spacer.style.height='3000px';
-                                  try {
-                                    body.append(spacer);
-                                    followAnchors=[{y:window.innerHeight/2+200,time:1},
-                                                   {y:window.innerHeight/2+400,time:3}];
-                                    receivePlayback({epoch,position:1,playing:false,reset:false});
-                                    pending=2;cancelAnimation();paintAt(2,false);scrollProgrammatically(300);
-                                    if(playback.position!==1)return false;
-                                    receivePlayback({epoch,position:1,playing:false,reset:false});
-                                    if(pending!==2 || Math.abs(window.scrollY-300)>1)return false;
-                                    receivePlayback({epoch:epoch+1,position:1,playing:false,reset:false});
-                                    if(pending!==null || Math.abs(window.scrollY-200)>1 || paintPosition!==1)return false;
-                                    receivePlayback({epoch:epoch-1,position:3,playing:false,reset:false});
-                                    if(playback.position!==1)return false;
-                                    pending=2;paintAt(2,false);scrollProgrammatically(310);
-                                    receivePlayback({epoch:epoch+1,position:2,playing:false,reset:false,committedTarget:2});
-                                    if(pending!==null || Math.abs(window.scrollY-310)>1)return false;
-                                    pending=2.5;paintAt(2.5,false);scrollProgrammatically(350);
-                                    receivePlayback({epoch:epoch+1,position:2,playing:false,reset:false,committedTarget:2});
-                                    return pending===null && Math.abs(window.scrollY-300)<=1 && playback.position===2;
-                                  } finally {
-                                    cancelManual();epoch=savedEpoch;followAnchors=savedAnchors;
-                                    spacer.remove();update({position:0,playing:false,reset:true},true);
-                                  }
-                                })()
-                                """);
-                            Assert(reconciliation == "true", "Reader preview never replaces host clock; reconciliation rejects stale snapshots and restores canceled or superseded offsets");
-
-                            // Keep the synthetic article isolated from MainWindow's playback timer
-                            // until the rendering assertions finish. No real audio is loaded here.
-                            readerWindow.Hide();
-                            nextReader = readerWindow;
-                            var readerButton = (Button)window.FindName("ScriptButton");
-                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                            Assert(window.ScriptHost.HasWindow && window.ScriptHost.IsVisible &&
-                                readerWindow.IsVisible && readerButton.ToolTip?.ToString() == "隐藏原文",
-                                "Script host opens the reader and updates the button");
-                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                            Assert(window.ScriptHost.HasWindow && !window.ScriptHost.IsVisible &&
-                                !readerWindow.IsVisible && readerButton.ToolTip?.ToString() == "显示原文",
-                                "Script host hides the reader without destroying it");
-                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                            Assert(window.ScriptHost.IsVisible && readerWindow.IsVisible,
-                                "Script host reuses the existing reader when shown again");
-                            Assert(!progressTimer.IsEnabled,
-                                "Opening and hiding the reader while idle does not start progress refresh");
-                            if (WaveOut.DeviceCount > 0)
-                            {
-                                string timerAudio = Path.Combine(readerFolder, "sample.wav");
-                                using (var writer = new WaveFileWriter(timerAudio, new WaveFormat(44100, 16, 1)))
-                                {
-                                    byte[] silence = new byte[44100 * 2];
-                                    for (int i = 0; i < 10; i++) writer.Write(silence, 0, silence.Length);
-                                }
-                                try
-                                {
-                                    await window.Controller.Session.RunActionAsync(() =>
-                                        window.Controller.Session.LoadTrackAsync(new AudioTrack { FilePath = timerAudio }));
-                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
-                                        "Playing with the visible reader uses 25 ms progress refresh");
-                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(100),
-                                        "Hiding the reader during playback immediately restores 100 ms refresh");
-                                    readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                                    Assert(progressTimer.IsEnabled && progressTimer.Interval == TimeSpan.FromMilliseconds(25),
-                                        "Showing the reader during playback immediately restores 25 ms refresh");
-                                    await window.Controller.Session.StopAsync();
-                                    Assert(!progressTimer.IsEnabled,
-                                        "Stopping playback with a visible reader stops progress refresh");
-                                }
-                                finally
-                                {
-                                    await window.Controller.Session.RunActionAsync(window.Controller.Session.CloseTrackAsync);
-                                }
-                            }
-                            else Console.WriteLine("SKIP progress interval transitions: no waveOut device available.");
-                            // Closing the companion itself also hides it and preserves the instance.
-                            readerWindow.Close();
-                            Assert(window.ScriptHost.HasWindow && !window.ScriptHost.IsVisible &&
-                                readerButton.ToolTip?.ToString() == "显示原文",
-                                "Companion close hides it and updates the owner");
-                            readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                            var readerHandle = new System.Windows.Interop.WindowInteropHelper(readerWindow).Handle;
-                            int readerStyle = GetWindowLong(readerHandle, -16);
-                            Assert((readerStyle & 0x00030000) == 0 && (readerStyle & 0x00040000) != 0,
-                                "Reader disables minimize and maximize while retaining resize border");
-                            bool closedBeforeMinimize = false;
-                            readerWindow.Closed += (_, _) => closedBeforeMinimize = window.WindowState != WindowState.Minimized;
-                            SendMessage(new System.Windows.Interop.WindowInteropHelper(window).Handle, 0x0112, new IntPtr(0xf020), IntPtr.Zero);
-                            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
-                            Assert(closedBeforeMinimize && window.WindowState == WindowState.Minimized && !IsWindow(readerHandle) &&
-                                !window.ScriptHost.HasWindow,
-                                "Native minimize command closes reader before minimizing owner");
-                            window.WindowState = WindowState.Normal;
-                            await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
-                            Assert(!window.ScriptHost.HasWindow && !IsWindow(readerHandle),
-                                "Restoring owner does not reopen closed reader");
-                            var hiddenReader = new ScriptWindow(Path.Combine(readerFolder, "cache"));
-                            try
-                            {
-                                nextReader = hiddenReader;
-                                readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                                readerButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                                bool hiddenClosed = false;
-                                hiddenReader.Closed += (_, _) => hiddenClosed = true;
-                                window.WindowState = WindowState.Minimized;
-                                await window.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
-                                Assert(hiddenClosed && !window.ScriptHost.HasWindow,
-                                    "Programmatic minimize closes even a hidden reader");
-                                window.WindowState = WindowState.Normal;
-                            }
-                            finally { hiddenReader.CloseForOwner(); }
-                        }
-                        finally
-                        {
-                            nextReader = null;
-                            // On an assertion failure, dispose through the owner host before
-                            // releasing the standalone fixture.
-                            if (window.ScriptHost.HasWindow)
-                                window.WindowState = WindowState.Minimized;
-                            window.WindowState = WindowState.Normal;
-                            readerWindow.CloseForOwner();
-                            for (int attempt = 0; attempt < 20; attempt++)
-                            {
-                                try { Directory.Delete(readerFolder, true); break; }
-                                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                                {
-                                    if (attempt == 19) Console.WriteLine("Temporary WebView2 cache still in use: " + readerFolder);
-                                    else await Task.Delay(250);
-                                }
-                            }
-                        }
-                    }
                     if (WaveOut.DeviceCount == 0)
                     {
                         Console.WriteLine("SKIP UI script scroll playback checks (7 assertions plus Settings restoration): no waveOut device is available.");
@@ -2324,7 +2380,7 @@ internal static class UiChecks
                     using (var file = new FileStream(Directory.GetFiles(audioFolder, "*.mp3")[0], FileMode.Open, FileAccess.Read, FileShare.None))
                         Assert(file.Length > 0, "Close during analysis releases analysis reader");
                 }
-                catch (Exception ex) { Console.WriteLine("FAIL UI: " + ex); failed++; }
+                catch (Exception ex) { Console.WriteLine("FAIL UI [main window/playback or setup]: " + ex); failed++; }
                 finally
                 {
                     if (window is not null && window.IsVisible) { window.Close(); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle); }
