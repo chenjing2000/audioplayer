@@ -38,10 +38,12 @@ Feature CI executes UI once, workflow smoke, Publish and Test-PublishedApp. Tag-
 | Same main Windows local | 67 | 426 | 5 | 4 | 502 |
 | PR #25 `0331acb` hosted | 77 | 369 | 8 | 4 | 458 |
 | R6.6 local Windows UI rerun | 77 | 512 | 8 | n/a | 597 |
+| PR #25 squash `68d48d2` hosted | 77 | 370 | 8 | 4 | 459 |
+| Same PR #25 main Windows UI rerun | 77 | 512 | 8 | n/a | 597 |
 
 PR #24 local waveOut, reader navigation, all seven Enter diagnostics and prior 34/34 manual checks passed at identical application code; optional real MP3 skipped. Main CI [46606060750](https://github.com/chenjing2000/audioplayer/actions/runs/46606060750); final documentation CI [46617682274](https://github.com/chenjing2000/audioplayer/actions/runs/46617682274). Do not attribute these local results to PR #25.
 
-PR #25 T05 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793507302) / [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793512090): both first attempts, zero failures; all three named UI scenarios, 458 checks plus 6 workflow smoke (including new tools/ASCII/parser checks). Optional valid-MP3 and waveOut skipped. T01–T04 and earlier exact runs in historical record below. Both T06 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794609683) and [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794618276) at `28bb499` passed first attempts: 458 distinct checks (77 Core, 369 UI, 8 safeguards, 4 EXE) plus 6 workflow smoke; zero failures. R4 ordinary CI accepted. R5 F01/F02 test-only remediation pending CI.
+PR #25 T05 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793507302) / [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46793512090): both first attempts, zero failures; all three named UI scenarios, 458 checks plus 6 workflow smoke (including new tools/ASCII/parser checks). Optional valid-MP3 and waveOut skipped. T01–T04 and earlier exact runs in historical record below. Both T06 [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794609683) and [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46794618276) at `28bb499` passed first attempts: 458 distinct checks (77 Core, 369 UI, 8 safeguards, 4 EXE) plus 6 workflow smoke; zero failures. R4 ordinary CI accepted. R5 F01/F02 test-only remediation subsequently passed [branch CI](https://github.com/chenjing2000/audioplayer/actions/runs/46796353260) and [PR CI](https://github.com/chenjing2000/audioplayer/actions/runs/46796359806) at `fbabfb9`.
 
 ## Performance checks (opt-in, Windows)
 
@@ -78,7 +80,7 @@ Geometry ranges nonoverlapping at all sizes; load ranges nonoverlapping at 10000
 
 User approved F01/F02/F03. F01: await Closed for still-registered MainWindow fixtures, including hidden or already-closing windows, with a five-second test-only timeout; record cleanup exceptions as failures, attempt remaining owners, signal completion after WPF dispatcher exits. The normal reader and benchmark closures reuse the same helper. F02: fresh WAV path, close synchronously on AnalysisStarted (after cache inspection, before PCM detector is queued) with IsAnalyzing/path check, await Closed and retain exclusive file access/player release checks. This proves cancellation at the analysis-start boundary, not guaranteed interruption of a PCM read in progress. Existing held/faulted selection, analysis and trim shutdown fixtures remain to test waiting. No production modifications. F01/F02 passed the local R6.5B Full suite; R6.5A separately verified gate-scenario failure isolation and normal cleanup. At the R6.5 acceptance stage, hosted CI for the then-uncommitted final tree remained pending; actual device-stop callback loss remains unverified.
 
-F03: before authorized squash merge/cleanup, retain `archive/comprehensive-review-2026-12-02` at accepted feature head and verify it contains the pre-compaction revision; never delete that archive as a merged working branch. No tag/release. Archive not yet created.
+F03: archive `archive/comprehensive-review-2026-12-02` was created before the authorized squash merge, verified at final accepted head `d20c1b83c3552b14a2cc1d746ddb23935adeea0f`, and confirmed to contain pre-compaction commit `0331acb`. Never delete that archive as a merged working branch. No tag/release.
 
 ## R6 final acceptance (2026-12-02)
 
@@ -95,7 +97,7 @@ The following is local Windows evidence recorded during R6 acceptance for `refac
 
 R6.5B specifically passed real MP3 album/duration metadata and filename fallback, missing-metadata fallback, concurrent Stop/Seek serialization, and playback lifecycle/seek/file release. The supplied MP3 directory enabled the optional real-MP3 checks that had been skipped in earlier runs.
 
-R6.5C included more than ten large/small subtitle switches without noticeable sustained lag, observation of AudioPlayer/WebView2 memory and handle trends, settings persistence after restart, and source-file release after closing. This is observational evidence, not a quantitative memory-leak test.
+R6.5C included at least ten large/small subtitle switches without noticeable sustained lag, observation of AudioPlayer/WebView2 memory and handle trends, settings persistence after restart, and source-file release after closing. This is observational evidence, not a quantitative memory-leak test.
 
 The distinct automated assertion total is 605 (81 Core + 512 UI + 8 publishing safeguards + 4 published-EXE checks). The 6 workflow smoke checks are separate. R6.5A is a deliberate negative test and is not included in the pass total.
 
@@ -106,7 +108,7 @@ R6.6 changed the three remaining non-atomic failure-counter increments in `tests
 
 The targeted `.\tools\Test.ps1 -Suite UI` run passed 512 UI checks, 77 Core checks and 8 publishing safeguards (597 distinct assertions; zero failures). Valid-MP3 metadata checks were skipped because no local `audio/*.mp3` fixture was supplied. The run reported a temporary WebView2 cache still in use. This was not a Full suite, published-EXE check, workflow-smoke run or hosted CI run. The 597 checks overlap earlier R6.5 evidence and are not additive to the R6.5 total of 605.
 
-No production source, debounce interval, application version, tag or release changed. The R6.6 changes are committed and pushed to PR #25. Final hosted push and PR workflows for the R6 source tree passed: UI 370/370, Core 77/77, publishing safeguards 8/8, workflow smoke 6/6, Publish succeeded and Published EXE checks 4/4. Hosted valid-MP3 metadata tests were skipped because no `audio/*.mp3` fixture was present; audio-device playback checks were skipped because no waveOut device was available. No merge has been performed.
+No production source, debounce interval, application version, tag or release changed. The R6.6 changes are committed and pushed to PR #25. Final hosted push and PR workflows for the R6 source tree passed: UI 370/370, Core 77/77, publishing safeguards 8/8, workflow smoke 6/6, Publish succeeded and Published EXE checks 4/4. Hosted valid-MP3 metadata tests were skipped because no `audio/*.mp3` fixture was present; audio-device playback checks were skipped because no waveOut device was available. At that stage no merge had been performed; subsequent merge evidence is below.
 ## Historical evidence
 
 [Complete previous Testing.md](https://github.com/chenjing2000/audioplayer/blob/0331acbc680a47a76eccec1269ecadcae73d6c10/docs/Testing.md) at fixed commit `0331acbc680a47a76eccec1269ecadcae73d6c10` preserves every pre-compaction section, including unsuccessful CI/local runs, exact historical acceptance, manual checklists, PR #1–24 and R0–R4.5 logs/protocols. [Previous HANDOFF.md](https://github.com/chenjing2000/audioplayer/blob/0331acbc680a47a76eccec1269ecadcae73d6c10/docs/HANDOFF.md) preserves historical implementation notes. Use `git show 0331acbc680a47a76eccec1269ecadcae73d6c10:docs/Testing.md` to retrieve original text; historical “pending” headings do not describe current status. T05 final CI evidence is recorded in this live file. [2026-10-13 Health Check](Health-Check-2026-10-13.md) is historical only.
@@ -114,4 +116,19 @@ No production source, debounce interval, application version, tag or release cha
 
 ## R6.7 hosted CI for the final R6 source tree (2026-12-02)
 
-The final hosted push workflow [46877283013](https://github.com/chenjing2000/audioplayer/actions/runs/46877283013) and PR #25 workflow [46877292498](https://github.com/chenjing2000/audioplayer/actions/runs/46877292498) both passed on source tree commit `0649cf9808ab5a687075c0971fa11187bf360ced`. Each completed Core and WPF UI regression, workflow smoke, portable EXE publish and published-EXE checks successfully. Results: 77 Core checks, 370 UI checks, 8 publishing safeguards, 6 workflow smoke checks and 4 published-EXE checks passed; publishing succeeded. The hosted runner skipped valid-MP3 metadata checks because no `audio/*.mp3` fixture was present and skipped audio-device playback checks because no waveOut device was available. The local R6.5B Full suite separately passed the supplied real-MP3 checks. No merge, version bump, tag or release has been performed.
+The final hosted push workflow [46877283013](https://github.com/chenjing2000/audioplayer/actions/runs/46877283013) and PR #25 workflow [46877292498](https://github.com/chenjing2000/audioplayer/actions/runs/46877292498) both passed on source tree commit `0649cf9808ab5a687075c0971fa11187bf360ced`. Each completed Core and WPF UI regression, workflow smoke, portable EXE publish and published-EXE checks successfully. Results: 77 Core checks, 370 UI checks, 8 publishing safeguards, 6 workflow smoke checks and 4 published-EXE checks passed; publishing succeeded. The hosted runner skipped valid-MP3 metadata checks because no `audio/*.mp3` fixture was present and skipped audio-device playback checks because no waveOut device was available. The local R6.5B Full suite separately passed the supplied real-MP3 checks. At that stage no merge had been performed; no version bump, tag or release was performed.
+
+## PR #25 merge and post-merge acceptance (2026-12-02)
+
+User explicitly authorized Ready for review and Squash Merge. PR #25 merged into main at `68d48d2413cc10a0230ee04af482599272b78265`, parent `efb45a1`. GitHub tree identity was verified: the accepted development head `d20c1b83c3552b14a2cc1d746ddb23935adeea0f` and the squash commit both have tree `fcb4b1269313e4c4befbbbca33ae7bcf3a71dc36`. F03 archive points to the accepted head and contains `0331acb`.
+
+| Stage | Evidence | Result |
+|---|---|---|
+| Final accepted feature push CI | [46878085336](https://github.com/chenjing2000/audioplayer/actions/runs/46878085336) | Passed |
+| Final accepted PR CI | [46878093989](https://github.com/chenjing2000/audioplayer/actions/runs/46878093989) | Passed |
+| Post-merge main CI | [46880499078](https://github.com/chenjing2000/audioplayer/actions/runs/46880499078) | 77 Core, 370 UI, 8 safeguards, 4 EXE = 459 checks passed; 6 workflow smoke passed; Publish succeeded |
+| Post-merge Windows regression | `tools/Test.ps1 -Suite UI` at `68d48d2` | 77 Core, 512 UI, 8 safeguards = 597 checks passed, zero failures |
+
+Local regression guarded branch, HEAD, tree and clean working tree before running; unchanged HEAD and clean working tree after running. Stop completed before ActiveOperation observation; pending-preview cancellation, held asynchronous gate, real analysis-start close and file-release checks passed. The optional valid-MP3 metadata check was skipped (no fixture); a temporary WebView2 cache still-in-use message was reported. Hosted CI also skipped waveOut playback tests because no device was available. The hosted Actions Node.js 20 deprecation warning is non-blocking. These repeated checks overlap earlier R6 evidence, not additional distinct coverage; no new post-merge Full, manual, standalone EXE or performance run is claimed. Previously listed optional verification boundaries remain unverified.
+
+Closeout is documentation-only; verify subsequent docs CI on Actions, sync local main and clean only the merged working branch, retaining F03. No version bump, tag or release.
