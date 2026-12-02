@@ -1591,10 +1591,14 @@ if (!string.IsNullOrWhiteSpace(realTrimInput))
     Check("Real WAV/MP3/M4A trim retains its source and output format", () =>
     {
         string source = Path.GetFullPath(realTrimInput);
-        long initialLength = new FileInfo(source).Length;
+        byte[] originalHash;
+        using (var input = File.OpenRead(source))
+            originalHash = System.Security.Cryptography.SHA256.HashData(input);
         SilenceTrimResult trim = SilenceTrimmer.TrimAsync(source, new SilenceOptions()).GetAwaiter().GetResult();
         Assert(File.Exists(source) && File.Exists(trim.OutputPath));
-        Assert(new FileInfo(source).Length == initialLength, "Original test input was changed");
+        using (var input = File.OpenRead(source))
+            Assert(System.Security.Cryptography.SHA256.HashData(input).SequenceEqual(originalHash),
+                "Original test input content was changed");
         Assert(Path.GetExtension(trim.OutputPath).Equals(Path.GetExtension(source), StringComparison.OrdinalIgnoreCase));
         Assert(trim.TrimmedRangeCount > 0, "Real trimming input must contain compressible silence");
         Assert(trim.RemovedDuration >= TimeSpan.Zero);
