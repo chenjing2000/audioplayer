@@ -2206,12 +2206,29 @@ internal static class UiChecks
                     if (window.Controller.Silence.AnalysisTask is Task seekAnalysis) await seekAnalysis;
                     await scriptPlayer.CloseAsync();
                     File.Delete(seekPath);
-                    if (Directory.GetFiles(audioFolder, "*.mp3").Length == 0)
+                    // These checks exercise playback controls, not MP3 decoding. Use a
+                    // known signal with several navigable pauses in an isolated folder.
+                    string controlFolder = Path.Combine(audioFolder, "ui-controls");
+                    Directory.CreateDirectory(controlFolder);
+                    string[] controlPaths = Enumerable.Range(1, 3)
+                        .Select(i => Path.Combine(controlFolder, $"{i:00}.wav")).ToArray();
+                    const int controlRate = 44100;
+                    float[] controlTone = Enumerable.Range(0, controlRate)
+                        .Select(i => 0.1f * (float)Math.Sin(2 * Math.PI * 440 * i / controlRate)).ToArray();
+                    float[] controlSilence = new float[2 * controlRate];
+                    using (var writer = new WaveFileWriter(controlPaths[0],
+                        WaveFormat.CreateIeeeFloatWaveFormat(controlRate, 1)))
                     {
-                        Console.WriteLine("SKIP audio-dependent UI checks: no local MP3 available.");
-                        return;
+                        for (int i = 0; i < 10; i++)
+                        {
+                            writer.WriteSamples(controlTone, 0, controlTone.Length);
+                            writer.WriteSamples(controlSilence, 0, controlSilence.Length);
+                        }
                     }
-                    Assert(list.Columns.Count == 4 && list.Items.Count > 0, "Four columns and a nonempty audio list");
+                    File.Copy(controlPaths[0], controlPaths[1]);
+                    File.Copy(controlPaths[0], controlPaths[2]);
+                    await window.Controller.LoadFolderAsync(controlFolder);
+                    Assert(list.Columns.Count == 4 && list.Items.Count == 3, "Four columns and three generated audio tracks");
                     Assert(list.Columns[2].Header?.ToString() == "时长", "Duration header is shortened");
                     list.UpdateLayout();
                     var row0 = (DataGridRow)list.ItemContainerGenerator.ContainerFromIndex(0);
@@ -2251,8 +2268,10 @@ internal static class UiChecks
                      Assert(player.GetCurrentTime() == TimeSpan.Zero && player.IsPaused, "Timed backward seek clamps to zero and stays paused");
                      await window.HandleShortcutAsync(Key.Right, ModifierKeys.Control);
                      Assert(Math.Abs(player.GetCurrentTime().TotalSeconds - Math.Min(4, player.GetDuration().TotalSeconds)) < 0.1 && player.IsPaused, "Timed forward seek uses default step and stays paused");
-                     var ranges = SilenceResultStore.TryLoad(((AudioTrack)list.Items[0]).FilePath, new SilenceOptions())!;
-                    await player.SeekAsync(ranges[0].Middle);
+                     var ranges = SilenceResultStore.TryLoad(((AudioTrack)list.Items[0]).FilePath,
+                         window.Controller.Settings.GetSilenceOptions());
+                     Assert(ranges is { Count: >= 3 }, "Generated control audio has at least three verified pauses");
+                    await player.SeekAsync(ranges![0].Middle);
                     await window.HandleShortcutAsync(Key.Space);
                     double first = player.GetCurrentTime().TotalSeconds;
                     Task a = window.HandleShortcutAsync(Key.Right);
@@ -2358,26 +2377,34 @@ internal static class UiChecks
                     bitmap.Render(visual);
                     var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(bitmap));
                     using (var stream = File.Create(Path.Combine(folder, "window-preview.png"))) png.Save(stream);
+                    var controlsClosed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    window.Closed += (_, _) => controlsClosed.TrySetResult();
                     window.Close();
-                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                    await controlsClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     Assert(!window.IsVisible && !player.IsLoaded, "Window closes and releases audio");
-                    foreach (string path in Directory.GetFiles(audioFolder, "*.mp3"))
+                    foreach (string path in controlPaths)
                     {
                         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
                         Assert(file.Length > 0, "File released: " + Path.GetFileName(path));
                     }
+                    // A fresh path has no previous silence cache and avoids reusing a
+                    // control fixture that was already analyzed earlier in this run.
+                    string closeFolder = Path.Combine(audioFolder, "ui-close-analysis");
+                    Directory.CreateDirectory(closeFolder);
+                    string closePath = Path.Combine(closeFolder, "close.wav");
+                    File.Copy(controlPaths[0], closePath);
                     window = new MainWindow(settingsStore) { ShowInTaskbar = false, ShowActivated = false, Left = -20000, Top = -20000 };
                     window.Show();
                     if (window.Controller.Session.ActiveOperation is Task restoredStartup) await restoredStartup;
-                    await window.Controller.LoadFolderAsync(audioFolder);
-                    await window.HandleShortcutAsync(Key.Space);
+                    await window.Controller.LoadFolderAsync(closeFolder);
+                    await window.Controller.PlayAsync(window.Controller.Playlist.Tracks.Single());
                     Assert(window.Controller.Silence.IsAnalyzing, "Analysis in progress before close");
                     var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     window.Closed += (_, _) => closed.TrySetResult();
                     window.Close();
                     await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     Assert(!Field<PlayerEngine>(window.Controller.Session, "player")!.IsLoaded, "Close during analysis releases player");
-                    using (var file = new FileStream(Directory.GetFiles(audioFolder, "*.mp3")[0], FileMode.Open, FileAccess.Read, FileShare.None))
+                    using (var file = new FileStream(closePath, FileMode.Open, FileAccess.Read, FileShare.None))
                         Assert(file.Length > 0, "Close during analysis releases analysis reader");
                 }
                 catch (Exception ex) { Console.WriteLine("FAIL UI [main window/playback or setup]: " + ex); failed++; }

@@ -1695,12 +1695,6 @@ if (args.Contains("--ui"))
         Directory.CreateDirectory(uiFixture);
         try
         {
-            if (sampleMp3 is not null)
-            {
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "01.mp3"));
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "02.mp3"));
-                File.Copy(sampleMp3, Path.Combine(uiFixture, "03.mp3"));
-            }
             failures += await UiChecks.RunAsync(uiFixture);
         }
         finally
