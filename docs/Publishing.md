@@ -8,7 +8,7 @@
 
 发布脚本调用 AudioPlayer/Properties/PublishProfiles/Portable.pubxml 中的 Portable 配置。本项目采用 Release、win-x64、依赖本机运行时的单文件发布，嵌入原生加载器，不裁剪、不压缩、不分发 PDB 或 XML 文档。正式输出为 dist/AudioPlayer.exe。用户需要 .NET 10 Windows Desktop Runtime x64，普通 .NET Runtime 不足以运行 WPF；不需要 SDK。
 
-脚本先在 dist 下的唯一临时目录构建，排除调试符号和 XML 文档，确认剩余产物只有一个 EXE，再在同一卷中原子替换已有 EXE。构建失败、意外的额外依赖或 EXE 被占用时停止；保留旧程序、已有配置和其他用户文件。最终删除临时目录，不清理 bin/obj 构建缓存。同一项目不要同时执行发布、构建或测试。
+脚本先在 dist 下的唯一临时目录构建，排除调试符号和 XML 文档，确认剩余产物只有一个 EXE，并验证 FFmpeg 安装说明源文件及目标路径、检查已有 EXE 是否被占用。先原子安装 FFmpeg-Setup.txt，再在同一卷中原子替换 EXE。构建失败、意外的额外依赖、EXE 预检占用或安装说明无法写入时保留旧 EXE、已有配置和其他用户文件。若最后替换 EXE 失败，说明 TXT 可能已更新；两文件不是同一原子事务。最终删除临时目录，不清理 bin/obj 构建缓存。同一项目不要同时执行发布、构建或测试。
 
 若 Windows 执行策略阻止脚本，可仅对这次进程使用：
 
@@ -43,6 +43,6 @@ MSBuild copies `FFmpeg-Setup.txt` to development output; `Publish.ps1` copies it
 
 The merged `main` publishes `dist/AudioPlayer.exe` from `AudioPlayer/AudioPlayer.csproj`. Older EXE files in `dist/` are not automatically removed or migrated. After acceptance, close any old instance, optionally copy previous settings to `AudioPlayer.settings.json` if the new file is absent, and manually remove obsolete executables if desired. The release workflow builds the EXE from a clean checkout.
 
-## Script companion runtime (PR #17, pending Windows acceptance)
+## Script companion runtime
 
-The embedded reader uses Microsoft.Web.WebView2 1.0.4314.35. The existing single-EXE publish shape remains unchanged; the separate FFmpeg setup TXT is still provided. The Microsoft Edge WebView2 Runtime is not bundled. It is needed only for the Script window; initialization failure must be reported without preventing audio playback. Install it using Microsoft's official WebView2 Runtime installer if missing. Reader runtime cache is created under `cache/webview2` beside the actual EXE and is not a source of user scripts. Hosted CI verified publication and main-window launch at `14a354a`, not actual reader startup from the published EXE. Verify that separately before merge.
+The embedded reader uses Microsoft.Web.WebView2 1.0.4314.35. The existing single-EXE publish shape remains unchanged; the separate FFmpeg setup TXT is still provided. The Microsoft Edge WebView2 Runtime is not bundled. It is needed only for the Script window; initialization failure must be reported without preventing audio playback. Install it using Microsoft's official WebView2 Runtime installer if missing. Reader runtime cache is created under `cache/webview2` beside the actual EXE and is not a source of user scripts. Hosted CI verifies publication and main-window launch, not actual reader startup from the published EXE. See [Testing](Testing.md) for current and historical Windows acceptance boundaries.
